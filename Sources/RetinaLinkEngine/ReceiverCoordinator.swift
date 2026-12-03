@@ -90,15 +90,23 @@ public final class ReceiverCoordinator: ObservableObject {
                 self.renderedSession = session
                 self.renderer.resetCursor()
             }
-            guard self.renderer.present(surface, colorSpace: config.colorSpace, on: panel.id) else {
-                if self.renderer.activePresentationPath == .automatic && !self.renderer.isPreparingScanout {
-                    self.state = .error("Could not present the decoded RetinaLink display")
-                }
-                return
+            let isCurrent = { [weak self, weak receiver, weak session] in
+                guard let self, let receiver, let session else { return false }
+                return self.receiver === receiver && receiver.activeSession === session
             }
-            let state = ReceiverConnectionState.streaming(senderName: config.name, linkKind: config.linkKind,
-                                                          resolutionLabel: "\(config.width)×\(config.height)")
-            if self.state != state { self.state = state }
+            self.renderer.present(surface, colorSpace: config.colorSpace, on: panel.id, isCurrent: isCurrent) {
+                [weak self] presented in
+                guard let self, isCurrent() else { return }
+                guard presented else {
+                    if self.renderer.activePresentationPath == .automatic {
+                        self.state = .error("Could not present the decoded RetinaLink display")
+                    }
+                    return
+                }
+                let state = ReceiverConnectionState.streaming(senderName: config.name, linkKind: config.linkKind,
+                                                              resolutionLabel: "\(config.width)×\(config.height)")
+                if self.state != state { self.state = state }
+            }
         }
         receiver.onFrame = { config, session, _, decoded in
             presentation.enqueue(config, session, decoded.surface)
