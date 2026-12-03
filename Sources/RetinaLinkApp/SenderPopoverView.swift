@@ -148,12 +148,14 @@ struct SenderPopoverView: View {
                 )
             case .unavailable(let message):
                 audioWarning(message, canOpenSettings: false)
-            case .off, .connecting, .streaming, .pausedForMicrophone, .pausedForOutputDevice:
+            case .off, .readyToSelect, .connecting, .streaming, .pausedForMicrophone, .pausedForOutputDevice:
                 EmptyView()
             }
         }
     }
 
+    /// With the speaker installed the switch selects it as this Mac's sound output, exactly as
+    /// choosing it in Control Center does; without it the switch sends the built-in speakers' sound.
     private var soundRow: some View {
         HStack(spacing: 8) {
             Image(systemName: soundSymbol)
@@ -164,40 +166,73 @@ struct SenderPopoverView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 8)
-            Toggle("Sound on \(displayName)", isOn: $coordinator.sendAudio)
+            Toggle("Sound on \(displayName)", isOn: soundIsOn)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .labelsHidden()
+                .disabled(usesSpeaker && !isActive)
         }
-        .help("Plays this Mac's speaker sound on \(displayName) while streaming. "
+        .help(soundHelp)
+    }
+
+    private var soundIsOn: Binding<Bool> {
+        guard usesSpeaker else { return $coordinator.sendAudio }
+        return Binding(
+            get: { coordinator.isRetinaLinkAudioSelected },
+            set: { coordinator.setRetinaLinkAudioSelected($0) }
+        )
+    }
+
+    private var soundHelp: String {
+        if usesSpeaker {
+            return "Makes \(speakerName) this Mac's speaker while connected. You can also choose it in "
+                + "Control Center › Sound, System Settings › Sound, or an app's speaker menu. "
+                + "Calls and anything using the microphone stay on this Mac."
+        }
+        return "Plays this Mac's speaker sound on \(displayName) while streaming. "
             + "Calls, anything using the microphone, and AirPods or headphones stay on this Mac. "
-            + "Your keyboard volume keys control \(displayName).")
+            + "Your keyboard volume keys control \(displayName)."
     }
 
     private var soundSymbol: String {
         switch coordinator.audioStatus {
         case .streaming, .connecting: "speaker.wave.2.fill"
         case .pausedForMicrophone: "mic.fill"
-        case .pausedForOutputDevice: "headphones"
-        case .off, .permissionRequired, .unavailable: coordinator.sendAudio ? "speaker.wave.2" : "speaker.slash"
+        case .pausedForOutputDevice: usesSpeaker ? "speaker.slash" : "headphones"
+        case .off, .readyToSelect, .permissionRequired, .unavailable:
+            soundIsOn.wrappedValue ? "speaker.wave.2" : "speaker.slash"
         }
     }
 
     /// One quiet line saying where sound is playing right now; problems use `audioWarning` instead.
     private var soundCaption: String? {
         switch coordinator.audioStatus {
+        case .off:
+            usesSpeaker ? (isActive ? Self.choosePrompt(speakerName) : "“\(speakerName)” appears in Sound once you connect.") : nil
+        case .readyToSelect(let deviceName):
+            usesSpeaker ? Self.choosePrompt(deviceName) : nil
         case .connecting:
             "Connecting sound…"
         case .streaming:
-            "Playing on \(displayName)"
+            "Playing on \(usesSpeaker ? speakerName : displayName)"
         case .pausedForMicrophone(let appName):
             "Sound stays on this Mac while \(appName ?? "an app") uses the microphone, so calls don't echo."
         case .pausedForOutputDevice(let deviceName):
             "Sound stays on \(deviceName) while it's selected."
-        case .off, .permissionRequired, .unavailable:
+        case .permissionRequired, .unavailable:
             nil
         }
     }
+
+    private static func choosePrompt(_ speaker: String) -> String {
+        "Choose “\(speaker)” in Control Center › Sound, or turn it on here."
+    }
+
+    /// True when the RetinaLink speaker is installed and shows up in macOS Sound output.
+    private var usesSpeaker: Bool { coordinator.audioRoutingMode == .outputDevice }
+
+    /// The name macOS shows for the speaker, e.g. "iMac (RetinaLink)".
+    private var speakerName: String { coordinator.audioDeviceName ?? "\(displayName) (RetinaLink)" }
 
     // MARK: Display Size
 
