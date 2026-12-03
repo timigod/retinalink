@@ -2,13 +2,15 @@ import Foundation
 import RetinaLinkCore
 
 // Confined to AudioNetworkQueue. Video publishes peer changes asynchronously,
-// so message delivery never waits for video serialization or decode.
+// so audio never waits for video serialization or decode.
 final class AudioReceiverConnections: @unchecked Sendable {
     var onPacket: (@Sendable (AudioPacket) -> Void)?
     var onControl: (@Sendable (AudioControl) -> Void)?
+    var onScopedControl: (@Sendable (AudioControl, @escaping @Sendable () -> Void) -> Void)?
     var onDisconnect: (@Sendable () -> Void)?
 
     private var videoPeer: String?
+    private var legacyControl = false
     private var changingRoute = false
     private var active: Pending?
     private var pending: [ObjectIdentifier: Pending] = [:]
@@ -23,16 +25,19 @@ final class AudioReceiverConnections: @unchecked Sendable {
             entry.ready = true
             self.admit(entry)
         }
-        session.onMessage = { [weak self, weak entry] message in
+        session.onAudioControlPayload = { [weak self, weak entry] data in
             guard let self, let entry else { return }
-            switch message {
-            case .audioControl(let control):
-                if self.active === entry { self.onControl?(control) }
-                else { entry.control = control }
-            case .audioPacket(let packet):
-                if self.active === entry { self.onPacket?(packet) }
-            default: break
+            guard data.count == 8 else {
+                entry.session.close(reason: "Malformed audio control")
+                return
             }
+            if self.active === entry { self.receiveControl(data, entry: entry) }
+            else { entry.control = data }
+        }
+        session.onMessage = { [weak self, weak entry] message in
+            guard let self, let entry, self.active === entry, entry.playing,
+                  case .audioPacket(let packet) = message else { return }
+            self.onPacket?(packet)
         }
         session.onClose = { [weak self, weak entry] _ in
             guard let self, let entry else { return }
@@ -52,8 +57,9 @@ final class AudioReceiverConnections: @unchecked Sendable {
         }
     }
 
-    func updateVideoPeer(_ address: String?) {
+    func updateVideoPeer(_ address: String?, controlVersion: UInt8? = nil) {
         videoPeer = address
+        legacyControl = controlVersion != AudioControl.protocolVersion
         changingRoute = true
         active?.session.close(reason: "Audio video route changed")
         changingRoute = false
@@ -64,23 +70,36 @@ final class AudioReceiverConnections: @unchecked Sendable {
         }
     }
 
-    func closePlayback() {
-        active?.session.close(reason: "Receiver audio playback is unavailable")
-    }
-
     private func admit(_ entry: Pending) {
-        guard entry.ready, active == nil, let videoPeer,
-              videoPeer == entry.session.remoteAddress else { return }
+        guard entry.ready, active == nil, let videoPeer, videoPeer == entry.session.remoteAddress else { return }
         pending[ObjectIdentifier(entry.session)] = nil
         active = entry
-        if let control = entry.control { onControl?(control) }
+        if let control = entry.control { receiveControl(control, entry: entry) }
         entry.control = nil
+    }
+
+    private func receiveControl(_ data: Data, entry: Pending) {
+        guard let control = try? AudioControl(decoding: data, legacy: legacyControl) else {
+            entry.session.close(reason: "Malformed audio control")
+            return
+        }
+        entry.playing = control.active
+        onControl?(control)
+        onScopedControl?(control) { [weak self, weak entry] in
+            AudioNetworkQueue.queue.async { [weak self, weak entry] in
+                // The entry has the socket's identity and cannot be reused by
+                // a later session even if its address or port is unchanged.
+                guard let self, let entry, self.active === entry else { return }
+                entry.session.close(reason: "Receiver audio playback is unavailable")
+            }
+        }
     }
 
     private final class Pending: @unchecked Sendable {
         let session: TransportSession
         var ready = false
-        var control: AudioControl?
+        var playing = false
+        var control: Data?
 
         init(_ session: TransportSession) { self.session = session }
     }

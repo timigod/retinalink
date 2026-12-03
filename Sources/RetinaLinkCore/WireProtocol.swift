@@ -119,12 +119,13 @@ public struct ReceiverHello: Codable, Equatable, Sendable {
     public let panelIsHiDPI: Bool?
     public let supportsAudio: Bool?
     public let audioPort: UInt16?
+    public let audioControlVersion: UInt8?
 
     public init(name: String, panelPixelWidth: Int, panelPixelHeight: Int, cursorPort: UInt16?,
                 ingressKind: LinkKind? = nil, supportsLossless: Bool? = nil, losslessVersion: UInt8? = nil,
                 supportedProfiles: [HEVCProfile]? = nil, physicalWidthMm: Double? = nil,
                 physicalHeightMm: Double? = nil, panelIsHiDPI: Bool? = nil,
-                supportsAudio: Bool? = nil, audioPort: UInt16? = nil) {
+                supportsAudio: Bool? = nil, audioPort: UInt16? = nil, audioControlVersion: UInt8? = nil) {
         self.name = name
         self.panelPixelWidth = panelPixelWidth
         self.panelPixelHeight = panelPixelHeight
@@ -138,6 +139,7 @@ public struct ReceiverHello: Codable, Equatable, Sendable {
         self.panelIsHiDPI = panelIsHiDPI
         self.supportsAudio = supportsAudio
         self.audioPort = audioPort
+        self.audioControlVersion = audioControlVersion
     }
 }
 
@@ -149,9 +151,10 @@ public struct SenderConfig: Codable, Equatable, Sendable {
     public let colorSpace: StreamColorSpace
     public let linkKind: LinkKind
     public let cursorMode: CursorMode
+    public let audioControlVersion: UInt8?
 
     public init(name: String, width: UInt16, height: UInt16, profile: HEVCProfile, colorSpace: StreamColorSpace,
-                linkKind: LinkKind, cursorMode: CursorMode) {
+                linkKind: LinkKind, cursorMode: CursorMode, audioControlVersion: UInt8? = AudioControl.protocolVersion) {
         self.name = name
         self.width = width
         self.height = height
@@ -159,6 +162,7 @@ public struct SenderConfig: Codable, Equatable, Sendable {
         self.colorSpace = colorSpace
         self.linkKind = linkKind
         self.cursorMode = cursorMode
+        self.audioControlVersion = audioControlVersion
     }
 }
 
@@ -645,33 +649,46 @@ public struct AudioPacket: Equatable, Sendable {
 }
 
 public struct AudioControl: Equatable, Sendable {
+    public static let protocolVersion: UInt8 = 2
     public let active: Bool
     public let muted: Bool
-    public let volume: Float
+    public let volume: Float?
+    public var hasVolume: Bool { volume != nil }
 
-    public init(active: Bool, muted: Bool, volume: Float) {
+    public init(active: Bool, muted: Bool, volume: Float?) {
         self.active = active
         self.muted = muted
-        self.volume = volume.isNaN ? 0 : min(1, max(0, volume))
+        self.volume = volume.map { $0.isNaN ? 0 : min(1, max(0, $0)) }
     }
 
-    public func encoded() -> Data {
+    public func encoded() -> Data { encoded(legacy: false) }
+
+    package func encoded(legacy: Bool) -> Data {
         var writer = WireWriter(capacity: 8)
-        writer.put(UInt8((active ? 1 : 0) | (muted ? 2 : 0)))
+        // V5 requires a scalar. With no source reading, keep that receiver muted.
+        let mute = muted || (legacy && active && volume == nil)
+        writer.put(UInt8((active ? 1 : 0) | (mute ? 2 : 0) | (!legacy && hasVolume ? 4 : 0)))
         writer.put(UInt8(0))
         writer.put(UInt16(0))
-        writer.put(volume.bitPattern)
+        writer.put((volume ?? 0).bitPattern)
         return writer.data
     }
 
-    public init(decoding data: Data) throws {
+    public init(decoding data: Data) throws { try self.init(decoding: data, legacy: false) }
+
+    package init(decoding data: Data, legacy: Bool) throws {
         guard data.count == 8 else { throw WireError.malformedPayload }
         var reader = WireReader(data)
         let flags = try reader.get(UInt8.self)
-        guard flags & 0xfc == 0, try reader.get(UInt8.self) == 0, try reader.get(UInt16.self) == 0
+        let reservedMask: UInt8 = legacy ? 0xfc : 0xf8
+        guard flags & reservedMask == 0, try reader.get(UInt8.self) == 0, try reader.get(UInt16.self) == 0
         else { throw WireError.malformedPayload }
-        volume = Float(bitPattern: try reader.get(UInt32.self))
-        guard volume.isFinite, (0...1).contains(volume) else { throw WireError.malformedPayload }
+        let bits = try reader.get(UInt32.self)
+        let scalar = Float(bitPattern: bits)
+        let hasVolume = legacy || flags & 4 != 0
+        guard hasVolume ? (scalar.isFinite && (0...1).contains(scalar)) : bits == 0
+        else { throw WireError.malformedPayload }
+        volume = hasVolume ? scalar : nil
         active = flags & 1 != 0
         muted = flags & 2 != 0
     }

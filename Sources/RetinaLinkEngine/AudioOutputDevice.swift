@@ -1,14 +1,15 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import RetinaLinkCore
 
-struct AudioOutputDevice: Equatable {
+package struct AudioOutputDevice: Equatable {
     let id: AudioDeviceID
 
     static let system = AudioObjectID(kAudioObjectSystemObject)
     static var defaultProperty: AudioObjectPropertyAddress { address(kAudioHardwarePropertyDefaultOutputDevice) }
 
-    static var current: Self? {
+    package static var current: Self? {
         guard let id = read(system, defaultProperty, AudioDeviceID(0)), id != kAudioObjectUnknown else { return nil }
         return Self(id: id)
     }
@@ -22,44 +23,87 @@ struct AudioOutputDevice: Equatable {
         (0...2).map { output(kAudioDevicePropertyMute, $0) }
     }
 
-    var properties: [AudioObjectPropertyAddress] { Self.volumeProperties + Self.muteProperties }
+    var name: String { Self.string(id, kAudioObjectPropertyName) ?? "Audio output" }
+    var uid: String? { Self.string(id, kAudioDevicePropertyDeviceUID) }
+    var transportType: UInt32? { Self.read(id, Self.address(kAudioDevicePropertyTransportType), 0) }
 
-    var volume: Float {
-        let settings = Self.volumeProperties.map { Self.read(id, $0, Float32(0)) }
-        let channels = settings.dropFirst(2).compactMap { $0 }
-        return settings[0] ?? settings[1] ?? (channels.isEmpty ? 1 : channels.reduce(0, +) / Float(channels.count))
+    private static let jack = output(kAudioDevicePropertyJackIsConnected)
+    private static let dataSource = output(kAudioDevicePropertyDataSource)
+
+    var isBuiltInSpeakers: Bool {
+        func jackConnected(_ element: UInt32) -> Bool {
+            (Self.read(id, Self.output(kAudioDevicePropertyJackIsConnected, element), UInt32(0)) ?? 0) != 0
+        }
+        var streams = Self.output(kAudioDevicePropertyStreams)
+        var bytes: UInt32 = 0
+        guard transportType == kAudioDeviceTransportTypeBuiltIn,
+              AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes) == noErr, bytes > 0 else { return false }
+        return AudioGuardState.isBuiltInSpeakers(
+            builtIn: true,
+            uid: uid ?? "", jackConnected: (0...2).contains(where: jackConnected),
+            dataSource: Self.read(id, Self.dataSource, UInt32(0))
+        )
     }
 
-    var muted: Bool {
+    var properties: [AudioObjectPropertyAddress] {
+        Self.volumeProperties + Self.muteProperties + [Self.jack, Self.dataSource,
+            Self.output(kAudioDevicePropertyJackIsConnected, 1), Self.output(kAudioDevicePropertyJackIsConnected, 2)]
+    }
+
+    static func string(_ id: AudioObjectID, _ selector: UInt32) -> String? {
+        read(id, address(selector), Optional<CFString>.none).flatMap { $0 as String? }
+    }
+
+    package var volume: Float? {
+        let settings = Self.volumeProperties.map {
+            Self.read(id, $0, Float32(0)).flatMap { $0.isFinite && (0...1).contains($0) ? $0 : nil }
+        }
+        let channels = settings.dropFirst(2).compactMap { $0 }
+        return settings[0] ?? settings[1] ?? (channels.isEmpty ? nil : channels.reduce(0, +) / Float(channels.count))
+    }
+
+    var muted: Bool? {
         let settings = Self.muteProperties.map { Self.read(id, $0, UInt32(0)) }
         let channels = settings.dropFirst().compactMap { $0 }
-        return settings[0].map { $0 != 0 } ?? (!channels.isEmpty && channels.allSatisfy { $0 != 0 })
+        return settings[0].map { $0 != 0 } ?? (channels.isEmpty ? nil : channels.allSatisfy { $0 != 0 })
     }
 
-    struct Snapshot {
+    package final class Snapshot {
         let device: AudioOutputDevice
         private let volumes: [(AudioObjectPropertyAddress, Float32)]
         private let mutes: [(AudioObjectPropertyAddress, UInt32)]
+        private var changedVolume = false
+        private var changedMute = false
 
-        init(device: AudioOutputDevice) {
+        package init(device: AudioOutputDevice) {
             self.device = device
             volumes = Self.values(device, AudioOutputDevice.volumeProperties, Float32(0))
             mutes = Self.values(device, AudioOutputDevice.muteProperties, UInt32(0))
         }
 
-        /// Mixer fallback is used when a hardware setting is unavailable or fails.
-        func apply(volume: Float, muted: Bool) -> Float {
-            let hardwareVolume = Self.apply(device, volumes, value: volume)
-            let hardwareMute = Self.apply(device, mutes, value: muted ? 1 : 0)
-            if muted && !hardwareMute { return 0 }
-            return hardwareVolume ? 1 : volume
+        /// HAL scalars and mute flags are both four bytes. The optional
+        /// writer lets the loopback verify which controls would be touched.
+        package func apply(volume: Float?, muted: Bool, fallbackGain: Float,
+                           write: ((AudioObjectPropertyAddress, UInt32) -> Bool)? = nil) -> Float {
+            let write = write ?? { AudioOutputDevice.write(self.device.id, $0, $1) }
+            let hardwareVolume = volume.map { value in
+                Self.apply(volumes.map { $0.0 }, value: value.bitPattern, write: write)
+            } ?? false
+            let hardwareMute = Self.apply(mutes.map { $0.0 }, value: muted ? 1 : 0, write: write)
+            changedVolume = changedVolume || hardwareVolume
+            changedMute = changedMute || hardwareMute
+            return hardwareVolume ? 1 : (volume ?? fallbackGain)
         }
 
         func restore() {
             // Restore virtual/master first, then per-channel values so any
             // preexisting balance or independent mute values return exactly.
-            for (property, value) in volumes { _ = AudioOutputDevice.write(device.id, property, value) }
-            for (property, value) in mutes { _ = AudioOutputDevice.write(device.id, property, value) }
+            if changedVolume {
+                for (property, value) in volumes { _ = AudioOutputDevice.write(device.id, property, value) }
+            }
+            if changedMute {
+                for (property, value) in mutes { _ = AudioOutputDevice.write(device.id, property, value) }
+            }
         }
 
         private static func values<T>(_ device: AudioOutputDevice, _ properties: [AudioObjectPropertyAddress], _ zero: T)
@@ -71,14 +115,14 @@ struct AudioOutputDevice: Equatable {
             }
         }
 
-        private static func apply<T>(_ device: AudioOutputDevice, _ controls: [(AudioObjectPropertyAddress, T)],
-                                     value: T) -> Bool {
-            for (property, _) in controls where property.mElement == kAudioObjectPropertyElementMain {
-                if AudioOutputDevice.write(device.id, property, value) { return true }
+        private static func apply(_ controls: [AudioObjectPropertyAddress], value: UInt32,
+                                  write: (AudioObjectPropertyAddress, UInt32) -> Bool) -> Bool {
+            for property in controls where property.mElement == kAudioObjectPropertyElementMain {
+                if write(property, value) { return true }
             }
             var changed = false
-            for (property, _) in controls where property.mElement != kAudioObjectPropertyElementMain {
-                let set = AudioOutputDevice.write(device.id, property, value)
+            for property in controls where property.mElement != kAudioObjectPropertyElementMain {
+                let set = write(property, value)
                 changed = changed || set
             }
             return changed
@@ -90,7 +134,7 @@ struct AudioOutputDevice: Equatable {
                                    mElement: kAudioObjectPropertyElementMain)
     }
 
-    private static func output(_ selector: AudioObjectPropertySelector, _ element: UInt32 = 0) -> AudioObjectPropertyAddress {
+    static func output(_ selector: AudioObjectPropertySelector, _ element: UInt32 = 0) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeOutput, mElement: element)
     }
 

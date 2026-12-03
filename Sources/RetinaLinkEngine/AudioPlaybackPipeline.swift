@@ -2,17 +2,17 @@ import AVFoundation
 import OSLog
 import Foundation
 import RetinaLinkCore
-import Synchronization
 
 // Engine and HAL writes live on a control queue. Only the ring buffer is
 // shared with the render callback.
 final class AudioPlaybackPipeline: @unchecked Sendable {
     private static let log = Logger(subsystem: "dev.retinalink", category: "audio")
     private let queue = DispatchQueue(label: "RetinaLink.audio.playback", qos: .userInitiated)
-    private let renderBuffer = RenderBuffer()
+    private let renderBuffer = RealtimeAudioRenderBuffer()
     private let pendingPackets = DispatchSemaphore(value: 16)
     private var engine: AVAudioEngine?
     private var output: AudioOutputDevice.Snapshot?
+    private var outputGain: Float = 0
     private var defaultObservation: AudioPropertyObservation?
     private var configurationObservation: (any NSObjectProtocol)?
     private var control: AudioControl?
@@ -20,16 +20,13 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     private var generation = 0
     private var lastSequence: UInt64?
 
-    func receive(_ packet: AudioPacket, onError: @escaping @Sendable () -> Void) {
+    func receive(_ packet: AudioPacket) {
         guard packet.sampleRate == 48_000, packet.channels == 2,
               pendingPackets.wait(timeout: .now()) == .success else { return }
         queue.async { [self] in
             defer { pendingPackets.signal() }
             guard !stopping, lastSequence.map({ packet.sequence > $0 }) ?? true else { return }
-            if control == nil {
-                start(AudioControl(active: true, muted: false, volume: 1), onError: onError)
-            }
-            guard engine != nil else { return }
+            guard control?.active == true, engine != nil else { return }
             lastSequence = packet.sequence
             renderBuffer.ring.withLock { $0.write(packet.pcmBytes) }
         }
@@ -69,11 +66,9 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
                   let left = buffers[0].mData?.assumingMemoryBound(to: Float.self),
                   let right = buffers[1].mData?.assumingMemoryBound(to: Float.self) else { return kAudio_ParamError }
             let frameCount = Int(frameCount)
-            renderBuffer.ring.withLock { ring in
-                ring.render(left: UnsafeMutableBufferPointer(start: left, count: frameCount),
-                            right: UnsafeMutableBufferPointer(start: right, count: frameCount))
-            }
-            silence.pointee = false
+            let rendered = renderBuffer.render(left: UnsafeMutableBufferPointer(start: left, count: frameCount),
+                right: UnsafeMutableBufferPointer(start: right, count: frameCount))
+            silence.pointee = ObjCBool(!rendered)
             return noErr
         }
         engine.attach(source)
@@ -119,9 +114,13 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         if output?.device != device {
             output?.restore()
             output = device.map { AudioOutputDevice.Snapshot(device: $0) }
+            // A device with a known hardware level can use unity gain.
+            // Keep an unknown device quiet until the sender supplies a level.
+            outputGain = device?.volume == nil ? 0 : 1
         }
-        engine.mainMixerNode.outputVolume = output?.apply(volume: control.volume, muted: control.muted)
-            ?? (control.muted ? 0 : control.volume)
+        outputGain = output?.apply(volume: control.volume, muted: control.muted, fallbackGain: outputGain)
+            ?? (control.volume ?? 0)
+        engine.mainMixerNode.outputVolume = control.muted ? 0 : outputGain
     }
 
     private func fadeAndStop() {
@@ -152,6 +151,7 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
         engine = nil
         output?.restore()
         output = nil
+        outputGain = 0
         control = nil
         stopping = false
         lastSequence = nil
@@ -159,8 +159,4 @@ final class AudioPlaybackPipeline: @unchecked Sendable {
     }
 
     deinit { finish() }
-
-    private final class RenderBuffer: Sendable {
-        let ring = Mutex(AudioRingBuffer())
-    }
 }
