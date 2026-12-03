@@ -24,12 +24,19 @@ as sharp as it is on the receiver's own desktop.
   `Direct Cable` > `Wired LAN` > `Wi-Fi` and hot-swapped live as cables come
   and go. If a direct cable has negotiated USB 2.0 speed (common with charging
   cables), the link tooltip tells you to use a USB 3 or Thunderbolt cable.
+- **Low-latency lossless audio.** Sound plays on the receiver Mac as 48 kHz
+  stereo PCM over its own voice-priority channel, so a lossless video settle
+  never makes it stutter. The sender's own speakers are muted at the Core
+  Audio level while streaming, so there is no echo. Your keyboard volume and
+  mute keys control the receiver, whose speakers are unmuted while streaming
+  and set back as they were when you disconnect. Turn it off with the Sound
+  switch in the menu.
 - **Apple Silicon and Intel.** Sender and receiver agree on the best hardware
   HEVC profile both Macs support, and the lossless settle works on all of them.
 - **Built for daily use.** Multi-display receivers (pick which screen to use),
   a low-latency 120 Hz Retina cursor overlay, no permission prompts on the
-  receiver, a single Screen Recording grant on the sender, and a triple-`Esc`
-  emergency exit on the receiver.
+  receiver, a Screen Recording grant and a one-time System Audio Recording
+  prompt on the sender, and a triple-`Esc` emergency exit on the receiver.
 
 ## Requirements
 
@@ -53,7 +60,10 @@ scripts/install-receiver.sh me@studio.local  # …on another Mac over SSH
 ```
 
 Open **RetinaLink** on the Mac whose screen you want to extend, allow Screen
-Recording once, and turn on the switch next to the receiver's name.
+Recording once, and turn on the switch next to the receiver's name. The first
+time sound streams, macOS asks once to allow System Audio Recording; if you
+decline, video keeps streaming and the menu offers **Open Settings**. The
+receiver never asks for any permission.
 
 Build options:
 

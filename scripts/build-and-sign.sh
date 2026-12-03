@@ -275,7 +275,8 @@ echo "==> Assembling bundles in dist/"
 mkdir -p "$DIST"
 assemble "RetinaLink" "RetinaLinkApp" "$BUNDLE_ID_PREFIX" "$WORK/Sender.icns" \
 '  <key>NSScreenCaptureUsageDescription</key><string>RetinaLink captures the virtual display it creates so it can stream it to another Mac.</string>
-  <key>NSLocalNetworkUsageDescription</key><string>RetinaLink discovers receiver Macs on your local network and streams your extended display.</string>'
+  <key>NSLocalNetworkUsageDescription</key><string>RetinaLink discovers receiver Macs on your local network and streams your extended display.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>RetinaLink captures system audio so it can play sound through the receiver Mac'"'"'s speakers.</string>'
 assemble "RetinaLink Receiver" "RetinaLinkReceiverApp" "$BUNDLE_ID_PREFIX.receiver" "$WORK/Receiver.icns" \
 '  <key>NSLocalNetworkUsageDescription</key><string>RetinaLink Receiver advertises this Mac on your local network so another Mac can extend its display here.</string>'
 

@@ -46,6 +46,13 @@ CGVirtualDisplay (hiDPI=1, dynamic logical size, stable vendor/product/serial)
   -> DisplayScanout switches the chosen ReceiverDisplay to its native raster at 1x or 2x
   -> Fullscreen borderless receiver window (direct Display P3 IOSurface on CALayer, AV sample-buffer / Metal alternatives)
   + Parallel 120Hz UDP cursor channel (NSEvent.mouseLocation + NSCursor.currentSystem hash cache -> CALayer cursor overlay)
+  + Parallel 48 kHz stereo PCM audio path (when ReceiverHello.supportsAudio and SenderCoordinator.sendAudio):
+      Core Audio process tap on system output (CATapMutedWhenTapped: local speakers muted at the HAL, no echo)
+      + hardware volume/mute observer on the sender's default output device
+      -> 0x0B audioPacket (Int16 LE interleaved) + 0x0C audioControl (active / muted / volume)
+      -> dedicated TCP channel to ReceiverHello.audioPort (Network.framework, serviceClass = .interactiveVoice, noDelay=true)
+      -> receiver jitter buffer -> AVAudioEngine AVAudioSourceNode on the default output
+      + receiver output mute/volume saved on start, mirrored from audioControl, restored on disconnect
 ```
 
 The media queue handles framing, frame delivery, and ACKs. VideoToolbox encode and
@@ -58,6 +65,14 @@ An ambiguous capture geometry falls back to a motion frame.
 
 The pipeline opens four slots for Thunderbolt below 10 ms RTT, five slots
 through 25 ms, and six above 25 ms. RTT samples are smoothed per session.
+
+Audio never shares a socket with video: it travels on its own TCP connection
+marked `interactiveVoice`, so a multi-megabyte lossless settle chunk cannot
+queue in front of a PCM packet. The receiver plays from a small jitter
+buffer. Audio is non-fatal: if
+System Audio Recording is denied or the tap fails, video keeps streaming and
+`SenderCoordinator.audioError` carries the message. Toggling `sendAudio`
+applies live while connected, or on the next connection.
 
 ### 3.2 Dynamic HiDPI Sizing (`HiDPIPreset`)
 
@@ -101,6 +116,9 @@ Message types:
   - **Progressive settle.** After 100 ms without a new capture, hash an 8×4 grid. Compress each changed tile with LZ4, also testing LZFSE if LZ4 exceeds 120,000 bytes and keeping the smaller result. Chunks are at most 3,500,000 bytes each including the wire header, with at most 28,000,000 bytes per settle. There is one outstanding chunk. The receiver ACKs each chunk and presents only the final snapshot, after all 32 tiles have arrived for a fresh settle.
   - **Cached resync.** HEVC motion leaves the last acknowledged staging snapshot intact. Settle sends only tiles whose hashes differ. An unchanged image can be presented again using one pixel from its staging base. A new capture cancels unsent chunks. The sender starts fresh after an aborted partial transfer, route change, or lossless rejection.
   - **Typing.** While exact content is presented, LZ4 patches can carry dirty rectangles covering up to 15% of the frame and 1.8 million pixels. The compressed patch budget is 512,000 bytes. Touched tiles with partially updated data are conservatively refreshed on the next cached settle.
+- `0x0B audioPacket` (Binary 24B header: `sequence: UInt64`, `timestampNs: UInt64`, `sampleRate: UInt32`, `channels: UInt8`, `format: UInt8` [0 = Int16 LE interleaved], `reserved: UInt16`, then `pcmBytes`). Sent only on the audio channel.
+- `0x0C audioControl` (Binary 8B: `flags: UInt8` [bit 0 = active, bit 1 = muted], `reserved: UInt8`, `reserved2: UInt16`, `volume: Float32`). Mirrors the sender's hardware volume and mute keys to the receiver's output.
+  - The receiver advertises `supportsAudio: Bool` and `audioPort: UInt16` in `ReceiverHello`. Peers without `supportsAudio` stream video only.
 
 ### 3.4 Multi-Interface Discovery & Wired/Wireless Auto-Switch (`EndpointRanker.swift`, `LinkDiscovery.swift`)
 
@@ -170,6 +188,7 @@ public struct StreamStats: Equatable, Sendable {
     public var codecLabel: String = "HEVC 4:4:4"
     public var isLosslessSettled: Bool = false
     public var linkSpeedMbps: Int?
+    public var isAudioStreaming: Bool = false  // footer shows "· Audio" while true
 }
 
 public struct HiDPIPreset: Codable, Hashable, Identifiable, Sendable {
@@ -194,6 +213,8 @@ public final class SenderCoordinator: ObservableObject {
     @Published public var autoConnect: Bool
     @Published public var launchAtLogin: Bool
     @Published public private(set) var hasScreenRecordingPermission: Bool
+    @Published public var sendAudio: Bool                       // default true, persisted in UserDefaults, applies live
+    @Published public private(set) var audioError: String?     // non-fatal; video keeps streaming
 
     public init()
     public func start()
@@ -203,6 +224,7 @@ public final class SenderCoordinator: ObservableObject {
     public func refreshPermissionStatus()
     public func requestScreenRecordingPermission()
     public func openScreenRecordingSettings()
+    public func openAudioCaptureSettings()
     public func shutdown()
 }
 
@@ -246,7 +268,9 @@ public final class ReceiverCoordinator: ObservableObject {
    - Auto-dismisses immediately on `disconnect`, socket EOF, or 3-second heartbeat timeout.
    - Triple-press `Esc` on the receiver's keyboard ALWAYS dismisses the overlay locally and restores the display mode.
    - Prevents receiver display sleep only while actively streaming; releases IOPMAssertion immediately on disconnect.
-3. **Zero TCC prompts for Receiver; minimal TCC for Sender**:
-   - Receiver requires **zero** TCC permissions (no Screen Recording, no Accessibility).
-   - Sender requires **only Screen Recording** (once, tied to its signed bundle ID; sign with a stable `SIGN_IDENTITY` so the grant survives rebuilds); cursor tracking uses `NSEvent.mouseLocation` + `NSCursor.currentSystem` without Accessibility permission.
-4. **Zero-traffic idle**: When no screen pixels change, ScreenCaptureKit stops emitting frames -> encoder and network drop to 0 fps / ~0% CPU.
+   - Restores the receiver output's saved mute state and volume on disconnect and triple-`Esc`.
+3. **No stuck local mute on the sender**: the sender's speakers are muted only by the Core Audio process tap (`CATapMutedWhenTapped`), never by changing the device's mute or volume. The HAL owns the tap's lifetime, so a disconnect, a disabled Sound switch, a crash or a force quit releases it and the speakers play again at once.
+4. **Zero TCC prompts for Receiver; minimal TCC for Sender**:
+   - Receiver requires **zero** TCC permissions (no Screen Recording, no Accessibility, no microphone or audio capture).
+   - Sender requires Screen Recording (once, tied to its signed bundle ID; sign with a stable `SIGN_IDENTITY` so the grant survives rebuilds) and, for sound, a one-time System Audio Recording prompt (`NSAudioCaptureUsageDescription`). Declining audio leaves video unaffected. Cursor tracking uses `NSEvent.mouseLocation` + `NSCursor.currentSystem` without Accessibility permission.
+5. **Zero-traffic idle**: When no screen pixels change, ScreenCaptureKit stops emitting frames -> encoder and network drop to 0 fps / ~0% CPU.
