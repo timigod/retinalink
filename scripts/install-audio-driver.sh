@@ -111,7 +111,15 @@ let status = withUnsafePointer(to: &qualifier) { qualifierPointer in
         UInt32(MemoryLayout<CFString>.size), qualifierPointer, &size, &plugIn
     )
 }
-exit(status == noErr && plugIn != AudioObjectID(kAudioObjectUnknown) ? 0 : 1)
+guard status == noErr, plugIn != AudioObjectID(kAudioObjectUnknown) else { exit(1) }
+address.mSelector = kAudioPlugInPropertyBundleID
+var reportedID: Unmanaged<CFString>?
+size = UInt32(MemoryLayout.size(ofValue: reportedID))
+let identityStatus = withUnsafeMutableBytes(of: &reportedID) {
+    AudioObjectGetPropertyData(plugIn, &address, 0, nil, &size, $0.baseAddress!)
+}
+guard identityStatus == noErr, let reportedID else { exit(1) }
+exit(reportedID.takeRetainedValue() as String == CommandLine.arguments[1] ? 0 : 1)
 SWIFT
 
 echo "==> Checking that Core Audio loaded $PLUGIN_ID"

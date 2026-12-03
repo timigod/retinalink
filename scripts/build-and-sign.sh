@@ -51,6 +51,10 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 BUNDLE_ID_PREFIX="${BUNDLE_ID_PREFIX:-dev.retinalink}"
+if ! [[ "$BUNDLE_ID_PREFIX" =~ ^[A-Za-z0-9.-]+$ ]]; then
+  echo "Invalid BUNDLE_ID_PREFIX: use only letters, digits, dots, and hyphens." >&2
+  exit 64
+fi
 [[ -z "$SIGN_IDENTITY" ]] && ADHOC=1
 VERSION="${VERSION:-1.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)}"
@@ -92,6 +96,7 @@ if (( BUILD_DRIVER )); then
     echo "==> Building RetinaLinkAudio.driver ($arch)"
     clang -arch "$arch" -mmacosx-version-min=15.0 -std=c11 -O2 -Wall -Wextra -Werror -bundle \
       -I "$ROOT/Sources/RetinaLinkAudioDriver/include" \
+      -DRETINALINK_AUDIO_BUNDLE_ID="\"${BUNDLE_ID_PREFIX}.audio\"" \
       -framework CoreAudio -framework CoreFoundation \
       "$DRIVER_SRC" -o "$BIN/RetinaLinkAudio.$arch"
     driver_slices+=("$BIN/RetinaLinkAudio.$arch")
@@ -374,7 +379,17 @@ install_app() {
   fi
 }
 
-(( INSTALL_LOCAL )) && install_app "RetinaLink" "RetinaLinkApp"
+if (( INSTALL_LOCAL )); then
+  install_app "RetinaLink" "RetinaLinkApp"
+  installed_driver="/Library/Audio/Plug-Ins/HAL/RetinaLinkAudio.driver/Contents/MacOS/RetinaLinkAudio"
+  if (( BUILD_DRIVER )) && [[ -f "$installed_driver" ]] &&
+     ! cmp -s "$installed_driver" "$DIST/RetinaLinkAudio.driver/Contents/MacOS/RetinaLinkAudio"; then
+    echo 'Installed RetinaLinkAudio.driver differs from dist/; run scripts/install-audio-driver.sh to update it.'
+  fi
+  if (( ADHOC )); then
+    echo 'Ad hoc signing resets Screen Recording on rebuild; set SIGN_IDENTITY to keep grants.'
+  fi
+fi
 if (( INSTALL_RECEIVER )); then
   install_app "RetinaLink Receiver" "RetinaLinkReceiverApp"
   echo "To keep it running at login, run scripts/install-receiver.sh --local on this Mac."

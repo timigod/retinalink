@@ -229,7 +229,11 @@ public final class SenderCoordinator: ObservableObject {
 
     public func setRetinaLinkAudioSelected(_ selected: Bool) {
         guard audioRoutingMode == .outputDevice, activeAudioRoute != nil else { return }
-        audio.setSelected(selected)
+        if selected, case .unavailable = audioStatus {
+            refreshAudio(preserveDriverSession: true, selectOnReady: true)
+        } else {
+            audio.setSelected(selected)
+        }
     }
 
     public func shutdown() {
@@ -397,7 +401,7 @@ public final class SenderCoordinator: ObservableObject {
                     AudioRoute(host: $0, port: session.advertisedAudioPort,
                                controlVersion: session.advertisedAudioControlVersion, peerName: peer.name)
                 }
-                self.refreshAudio()
+                self.refreshAudio(preserveDriverSession: true)
                 self.activeCandidate = self.startedCandidate ?? self.peers.first(where: { $0.id == peer.id })?.candidates
                     .first(where: { $0.host == session.remoteAddress && $0.kind == kind })
                 self.startedCandidate = nil
@@ -456,7 +460,11 @@ public final class SenderCoordinator: ObservableObject {
     private func reconnect(peer: DiscoveredPeer, reason: String) {
         guard selectedPeerID == peer.id else { return }
         activeAudioRoute = nil
-        refreshAudio()
+        if audioRoutingMode == .outputDevice {
+            audio.pauseTransportForHandoff()
+        } else {
+            refreshAudio()
+        }
         activeCandidate = nil
         startedCandidate = nil
         routeTask?.cancel()
@@ -506,7 +514,7 @@ public final class SenderCoordinator: ObservableObject {
         if activeAudioRoute != nil { refreshAudio() }
     }
 
-    private func refreshAudio() {
+    private func refreshAudio(preserveDriverSession: Bool = false, selectOnReady: Bool = false) {
         guard audioRoutingMode == .outputDevice || sendAudio, let route = activeAudioRoute else {
             audio.stop()
             updateAudio(AudioStreamUpdate(status: .off))
@@ -518,7 +526,8 @@ public final class SenderCoordinator: ObservableObject {
             return
         }
         audio.start(host: route.host, port: port, controlVersion: route.controlVersion, peerName: route.peerName,
-                    mode: audioRoutingMode) { [weak self] change in
+                    mode: audioRoutingMode, preserveDriverSession: preserveDriverSession,
+                    selectOnReady: selectOnReady) { [weak self] change in
             self?.updateAudio(change)
         }
     }

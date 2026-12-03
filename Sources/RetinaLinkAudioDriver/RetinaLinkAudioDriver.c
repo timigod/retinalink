@@ -36,6 +36,7 @@ typedef struct {
 static AudioFrame ring[Capacity];
 static _Atomic unsigned long long readCursor, writeCursor, lifecycle, anchorTicks, dropGeneration, droppedFrames;
 static _Atomic unsigned ioClients, references = 0;
+static _Atomic unsigned long long clockSeed = 1;
 static _Atomic uint32_t streamActive = 1;
 
 static pthread_mutex_t control = PTHREAD_MUTEX_INITIALIZER;
@@ -50,7 +51,6 @@ static double nanosPerTick = 1;
 static dispatch_queue_t notifications;
 static dispatch_source_t watchdogTimer;
 static AudioServerPlugInHostRef host;
-static bool lastRunning;
 
 static AudioServerPlugInDriverInterface driverInterface;
 static AudioServerPlugInDriverInterface *interfacePointer = &driverInterface;
@@ -119,6 +119,7 @@ static void setActive(bool enabled) {
     uint64_t next = atomic_load_explicit(&lifecycle, memory_order_relaxed) + 1;
     if (enabled) {
         atomic_store_explicit(&anchorTicks, mach_absolute_time(), memory_order_relaxed);
+        atomic_fetch_add_explicit(&clockSeed, 1, memory_order_release);
         atomic_store_explicit(&streamActive, 1, memory_order_relaxed);
     }
     atomic_store_explicit(&lifecycle, next, memory_order_release);
@@ -134,12 +135,8 @@ static void watchdog(void *unused) {
     pthread_mutex_lock(&control);
     bool expired = active() && (double)(mach_absolute_time() - lastContact) * nanosPerTick >= timeoutSeconds * 1e9;
     if (expired) setActive(false);
-    bool currentRunning = running();
-    unsigned changes = expired ? ListChanged : 0;
-    if (active() && lastRunning != currentRunning) changes |= RunningChanged;
-    lastRunning = currentRunning;
     pthread_mutex_unlock(&control);
-    if (changes) notify((void *)(uintptr_t)changes);
+    if (expired) notify((void *)(uintptr_t)ListChanged);
 }
 
 static double bounded(double value, double minimum, double maximum) {
@@ -657,7 +654,11 @@ static OSStatus startIO(AudioServerPlugInDriverRef driver, AudioObjectID object,
     (void)client;
     if (!validDriver(driver) || object != Device) return kAudioHardwareBadObjectError;
     if (!active()) return kAudioHardwareNotRunningError;
-    atomic_fetch_add_explicit(&ioClients, 1, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(&ioClients, 1, memory_order_acq_rel) == 0) {
+        atomic_store_explicit(&anchorTicks, mach_absolute_time(), memory_order_relaxed);
+        atomic_fetch_add_explicit(&clockSeed, 1, memory_order_release);
+        deliverChanges(RunningChanged);
+    }
     return noErr;
 }
 
@@ -666,7 +667,9 @@ static OSStatus stopIO(AudioServerPlugInDriverRef driver, AudioObjectID object, 
     if (!validDriver(driver) || object != Device) return kAudioHardwareBadObjectError;
     // The host pairs each successful StartIO with a StopIO.
     if (!atomic_load_explicit(&ioClients, memory_order_relaxed)) return kAudioHardwareNotRunningError;
-    atomic_fetch_sub_explicit(&ioClients, 1, memory_order_relaxed);
+    if (atomic_fetch_sub_explicit(&ioClients, 1, memory_order_acq_rel) == 1) {
+        deliverChanges(RunningChanged);
+    }
     return noErr;
 }
 
@@ -675,14 +678,13 @@ static OSStatus zeroTimestamp(AudioServerPlugInDriverRef driver, AudioObjectID o
     (void)client;
     if (!validDriver(driver) || object != Device) return kAudioHardwareBadObjectError;
     if (!sample || !ticks || !seed) return kAudioHardwareIllegalOperationError;
-    uint64_t generation = atomic_load_explicit(&lifecycle, memory_order_acquire);
+    *seed = atomic_load_explicit(&clockSeed, memory_order_acquire);
     uint64_t anchor = atomic_load_explicit(&anchorTicks, memory_order_relaxed);
     uint64_t now = mach_absolute_time();
     double periodTicks = (1e9 / SampleRate) * Capacity / nanosPerTick;
     uint64_t periods = now >= anchor ? (uint64_t)((double)(now - anchor) / periodTicks) : 0;
     *sample = (Float64)periods * Capacity;
     *ticks = anchor + (uint64_t)((double)periods * periodTicks);
-    *seed = generation;
     return noErr;
 }
 

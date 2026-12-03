@@ -15,9 +15,13 @@ enum ScreensaverController {
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "dev.retinalink", category: "display")
     private static let api: API? = {
         guard let image = dlopen("/System/Library/PrivateFrameworks/login.framework/login", RTLD_LAZY | RTLD_LOCAL)
-        else { return nil }
+        else {
+            logger.warning("Could not load the system screensaver interface")
+            return nil
+        }
         guard let isRunning = dlsym(image, "SACScreenSaverIsRunning"),
               let stop = dlsym(image, "SACScreenSaverStopNow") else {
+            logger.warning("Could not resolve the system screensaver functions")
             dlclose(image)
             return nil
         }
@@ -28,14 +32,26 @@ enum ScreensaverController {
 
     final class StopObservation: @unchecked Sendable {
         private let center = DistributedNotificationCenter.default()
-        private let token: NSObjectProtocol
-
-        init(_ stopped: @escaping @Sendable () -> Void) {
-            token = center.addObserver(forName: Notification.Name("com.apple.screensaver.didstop"),
-                                       object: nil, queue: .main) { _ in stopped() }
+        enum Event: Sendable {
+            case saverStopped
+            case unlocked
         }
 
-        deinit { center.removeObserver(token) }
+        private let tokens: [NSObjectProtocol]
+
+        init(_ notify: @escaping @Sendable (Event) -> Void) {
+            let center = self.center
+            tokens = [
+                center.addObserver(forName: Notification.Name("com.apple.screensaver.didstop"),
+                                   object: nil, queue: .main) { _ in notify(.saverStopped) },
+                center.addObserver(forName: Notification.Name("com.apple.screenIsUnlocked"),
+                                   object: nil, queue: .main) { _ in notify(.unlocked) },
+            ]
+        }
+
+        deinit {
+            tokens.forEach { center.removeObserver($0) }
+        }
     }
 
     static func isRunning() -> Bool { api?.isRunning() ?? false }

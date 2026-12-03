@@ -46,6 +46,8 @@ public final class DisplayRendererView: NSView {
     private var assertion = IOPMAssertionID(kIOPMNullAssertionID)
     private var userActivityAssertion = IOPMAssertionID(kIOPMNullAssertionID)
     private var screensaverStops: ScreensaverController.StopObservation?
+    private var focusDeferred = false
+    private var focusRetry: Task<Void, Never>?
     private var cursorHidden = false
     private var escapeTimes: [TimeInterval] = []
     private var cursorImage: (payload: CursorImage, image: CGImage)?
@@ -256,6 +258,9 @@ public final class DisplayRendererView: NSView {
     public func dismiss() {
         cancelDeferredPresentation()
         screensaverStops = nil
+        focusRetry?.cancel()
+        focusRetry = nil
+        focusDeferred = false
         overlay?.orderOut(nil)
         overlay?.contentView = nil
         overlay?.close()
@@ -284,15 +289,26 @@ public final class DisplayRendererView: NSView {
     }
 
     deinit {
+        focusRetry?.cancel()
         if userActivityAssertion != IOPMAssertionID(kIOPMNullAssertionID) {
             IOPMAssertionRelease(userActivityAssertion)
         }
     }
 
+    private var isSessionLocked: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
     private func restoreOverlayFocus(refreshCursor: Bool = false) {
         guard let overlay else { return }
-        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
-        guard session?["CGSSessionScreenIsLocked"] as? Bool != true else { return }
+        if isSessionLocked {
+            focusDeferred = true
+            return
+        }
+        focusDeferred = false
+        focusRetry?.cancel()
+        focusRetry = nil
         NSApplication.shared.activate()
         overlay.orderFrontRegardless()
         overlay.makeKeyAndOrderFront(nil)
@@ -344,10 +360,18 @@ public final class DisplayRendererView: NSView {
         layer?.contentsScale = scale
         imageLayer.contentsScale = scale
         cursorLayer.contentsScale = scale
-        screensaverStops = ScreensaverController.StopObservation { [weak self, weak window] in
+        screensaverStops = ScreensaverController.StopObservation { [weak self, weak window] event in
             Task { @MainActor in
                 guard let self, let window, self.overlay === window else { return }
                 self.restoreOverlayFocus(refreshCursor: true)
+                if event == .saverStopped, self.focusDeferred, self.focusRetry == nil {
+                    self.focusRetry = Task { [weak self, weak window] in
+                        do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                        guard let self, let window, self.overlay === window else { return }
+                        self.focusRetry = nil
+                        if !self.isSessionLocked { self.restoreOverlayFocus(refreshCursor: true) }
+                    }
+                }
             }
         }
         _ = IOPMAssertionDeclareUserActivity("RetinaLink connected" as CFString, kIOPMUserActiveLocal,
@@ -355,6 +379,7 @@ public final class DisplayRendererView: NSView {
         _ = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), "RetinaLink streaming" as CFString,
                                        &assertion)
+        window.orderFrontRegardless()
         ScreensaverController.interruptIfRunning()
         restoreOverlayFocus()
         return true

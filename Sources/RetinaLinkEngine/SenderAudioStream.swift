@@ -5,23 +5,35 @@ import Synchronization
 @MainActor
 final class SenderAudioStream {
     private let tap = AudioCapturePipeline()
-    private let driver = HALAudioCapturePipeline()
+    private let driver: any HALAudioStreaming
+    private var driverPeerName: String?
+    private var selectDriverOnReady = false
     private var session: TransportSession?
+    private var transportReady = false
     private var retry: Task<Void, Never>?
     private var generation = 0
 
-    func start(host: String, port: UInt16, controlVersion: UInt8?, peerName: String, mode: AudioRoutingMode,
-               onUpdate: @escaping @MainActor @Sendable (AudioStreamUpdate) -> Void) {
-        stop()
-        connect(host: host, port: port, legacy: controlVersion != AudioControl.protocolVersion,
-                peerName: peerName, mode: mode, canRetry: true, onUpdate: onUpdate)
+    init(driver: any HALAudioStreaming = HALAudioCapturePipeline()) {
+        self.driver = driver
     }
 
-    func stop() {
-        generation += 1
-        retry?.cancel()
-        retry = nil
-        finish()
+    func start(host: String, port: UInt16, controlVersion: UInt8?, peerName: String, mode: AudioRoutingMode,
+               preserveDriverSession: Bool = false, selectOnReady: Bool = false,
+               onUpdate: @escaping @MainActor @Sendable (AudioStreamUpdate) -> Void) {
+        let preserve = preserveDriverSession && mode == .outputDevice && driverPeerName == peerName
+        replaceTransport(keepingDriver: preserve)
+        if mode == .outputDevice {
+            driverPeerName = peerName
+            selectDriverOnReady = selectOnReady || selectDriverOnReady
+        }
+        connect(host: host, port: port, legacy: controlVersion != AudioControl.protocolVersion,
+                peerName: peerName, mode: mode, canRetry: true, keepingDriver: preserve, onUpdate: onUpdate)
+    }
+
+    func stop() { replaceTransport(keepingDriver: false) }
+
+    func pauseTransportForHandoff() {
+        replaceTransport(keepingDriver: driverPeerName != nil)
     }
 
     func reevaluate(retryPermission: Bool = false) {
@@ -29,25 +41,47 @@ final class SenderAudioStream {
         driver.reevaluate()
     }
 
-    func setSelected(_ selected: Bool) { driver.setSelected(selected) }
+    func setSelected(_ selected: Bool) {
+        if transportReady {
+            driver.setSelected(selected)
+        } else {
+            selectDriverOnReady = selected
+        }
+    }
 
-    private func finish() {
+    private func replaceTransport(keepingDriver: Bool) {
+        generation += 1
+        retry?.cancel()
+        retry = nil
+        finishSocket(keepingDriver: keepingDriver)
+    }
+
+    private func finishSocket(keepingDriver: Bool) {
         let previous = session
         session = nil
-        driver.stop()
+        transportReady = false
+        if keepingDriver {
+            driver.detachTransport()
+        } else {
+            driver.stop()
+            driverPeerName = nil
+            selectDriverOnReady = false
+        }
         tap.stop()
         previous?.finishAudio()
     }
 
     private func connect(host: String, port: UInt16, legacy: Bool, peerName: String, mode: AudioRoutingMode,
-                         canRetry: Bool, onUpdate: @escaping @MainActor @Sendable (AudioStreamUpdate) -> Void) {
+                         canRetry: Bool, keepingDriver: Bool,
+                         onUpdate: @escaping @MainActor @Sendable (AudioStreamUpdate) -> Void) {
         let session = TransportSession(audioHost: host, port: port, legacyAudioControl: legacy)
         self.session = session
         let delivery = AudioDelivery(session)
-        onUpdate(AudioStreamUpdate(status: .connecting))
+        if !keepingDriver { onUpdate(AudioStreamUpdate(status: .connecting)) }
         session.onReady = { [weak self, weak session] in
             DispatchQueue.main.async {
                 guard let self, let session, self.session === session, !session.isClosed else { return }
+                self.transportReady = true
                 let canCapture: @Sendable () -> Bool = { delivery.connected }
                 let packet: @Sendable (AudioPacket) -> Void = { delivery.packet($0) }
                 let control: @Sendable (AudioControl) -> Void = { delivery.control($0) }
@@ -59,8 +93,12 @@ final class SenderAudioStream {
                 }
                 switch mode {
                 case .outputDevice:
-                    self.driver.start(peerName: peerName, canCapture: canCapture, onPacket: packet,
-                                      onControl: control, onUpdate: update)
+                    self.driver.start(peerName: peerName, transport: HALAudioTransport(
+                        canCapture: canCapture, packet: packet, control: control, update: update))
+                    if self.selectDriverOnReady {
+                        self.selectDriverOnReady = false
+                        self.driver.setSelected(true)
+                    }
                 case .automaticTap:
                     self.tap.start(canCapture: canCapture, onPacket: packet, onControl: control) { status in
                         update(AudioStreamUpdate(status: status, forwarding: status == .streaming))
@@ -72,19 +110,20 @@ final class SenderAudioStream {
             delivery.invalidate()
             DispatchQueue.main.async {
                 guard let self, let session, self.session === session else { return }
-                self.finish()
+                let preserve = canRetry && mode == .outputDevice && self.driverPeerName == peerName
+                self.finishSocket(keepingDriver: preserve)
                 guard canRetry else {
                     onUpdate(AudioStreamUpdate(status: .unavailable("The audio connection to \(peerName) closed.")))
                     return
                 }
-                onUpdate(AudioStreamUpdate(status: .connecting))
+                if !preserve { onUpdate(AudioStreamUpdate(status: .connecting)) }
                 let generation = self.generation
                 self.retry = Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(500))
                     guard !Task.isCancelled, let self, self.generation == generation else { return }
                     self.retry = nil
                     self.connect(host: host, port: port, legacy: legacy, peerName: peerName,
-                                 mode: mode, canRetry: false, onUpdate: onUpdate)
+                                 mode: mode, canRetry: false, keepingDriver: preserve, onUpdate: onUpdate)
                 }
             }
         }

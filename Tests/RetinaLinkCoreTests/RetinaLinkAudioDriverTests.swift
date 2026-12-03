@@ -108,9 +108,9 @@ final class RetinaLinkAudioDriverTests: XCTestCase {
         return try XCTUnwrap(value?.takeRetainedValue() as? [String: Any])
     }
 
-    private func waitForChange(_ object: UInt32, _ selector: UInt32) {
+    private func waitForChange(_ object: UInt32, _ selector: UInt32, within timeout: Duration = .seconds(1)) {
         let change = PropertyChange(object: object, selector: selector)
-        let deadline = ContinuousClock.now + .seconds(1)
+        let deadline = ContinuousClock.now + timeout
         repeat {
             let seen = Self.changes.withLock { list in
                 guard let index = list.firstIndex(of: change) else { return false }
@@ -245,6 +245,34 @@ final class RetinaLinkAudioDriverTests: XCTestCase {
         let reset = try dictionary(driver, Int(kRetinaLinkAudioPropertyDrainPCM))
         XCTAssertEqual(reset["droppedFrames"] as? UInt64, 0)
         XCTAssertEqual(reset["pcm"] as? Data, Data())
+        XCTAssertEqual(config(driver, active: false), noErr)
+        waitForChange(1, kAudioPlugInPropertyDeviceList)
+    }
+
+    func testStartStopNotifyImmediatelyAndStoppedIOCanStillBeDrained() throws {
+        let driver = try start()
+        let methods = driver.pointee!.pointee
+        defer { _ = config(driver, active: false); _ = methods.Release(driver) }
+        XCTAssertEqual(config(driver, active: true, timeout: 30), noErr)
+        waitForChange(1, kAudioPlugInPropertyDeviceList)
+
+        for _ in 0..<2 {
+            XCTAssertEqual(methods.StartIO(driver, 2, 1), noErr)
+            waitForChange(2, kAudioDevicePropertyDeviceIsRunningSomewhere, within: .milliseconds(400))
+            XCTAssertEqual(try dictionary(driver, Int(kRetinaLinkAudioPropertyHeartbeat))["running"] as? Bool, true)
+            var cycle = AudioServerPlugInIOCycleInfo()
+            var stereo: [Float] = [0.25, -0.25]
+            XCTAssertEqual(stereo.withUnsafeMutableBytes {
+                methods.DoIOOperation(driver, 2, 3, 1, AudioServerPlugInIOOperation.writeMix.rawValue,
+                                      1, &cycle, $0.baseAddress, nil)
+            }, noErr)
+            XCTAssertEqual(methods.StopIO(driver, 2, 1), noErr)
+            waitForChange(2, kAudioDevicePropertyDeviceIsRunningSomewhere, within: .milliseconds(400))
+            let tail = try dictionary(driver, Int(kRetinaLinkAudioPropertyDrainPCM))
+            XCTAssertEqual(tail["running"] as? Bool, false)
+            XCTAssertEqual(tail["pcm"] as? Data, Data([0, 32, 0, 224]))
+            XCTAssertEqual(try dictionary(driver, Int(kRetinaLinkAudioPropertyDrainPCM))["pcm"] as? Data, Data())
+        }
         XCTAssertEqual(config(driver, active: false), noErr)
         waitForChange(1, kAudioPlugInPropertyDeviceList)
     }
