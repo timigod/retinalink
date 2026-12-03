@@ -52,7 +52,7 @@ CGVirtualDisplay (hiDPI=1, dynamic logical size, stable vendor/product/serial)
   + Parallel uncompressed 48 kHz 16-bit stereo PCM audio path (when ReceiverHello.supportsAudio), from one of two sources:
     .outputDevice (RetinaLinkAudio.driver installed; §3.8):
       apps play to "<Receiver> (RetinaLink)" -> HAL plug-in WriteMix -> Int16 lock-free SPSC ring
-      -> SenderCoordinator drains 'RLdr' every 5 ms -> 480-frame 0x0B audioPacket + 0x0C audioControl (same channel below)
+      -> HALAudioCapturePipeline (RetinaLinkEngine) drains 'RLdr' every 5 ms -> 480-frame 0x0B audioPacket + 0x0C audioControl (same channel below)
     .automaticTap (no driver; requires SenderCoordinator.sendAudio):
       Route gate: built-in speakers are the default output (jack/data-source check rules out wired headphones)
         AND no process has kAudioProcessPropertyIsRunningInput (mic in use) -> otherwise yield, sound stays local
@@ -178,7 +178,7 @@ Message types:
 
 - `ReceiverCoordinator.availableDisplays` lists every connected screen as a `ReceiverDisplay` (ID, name, native pixel size, HiDPI or 1×, main or not). The receiver advertises the selected display's panel, and the receiver popover shows a display picker only when there is more than one.
 - While streaming, `DisplayScanout` switches the selected display to a mode whose pixel raster equals its native panel (2× for HiDPI panels, 1× for standard monitors), so every streamed pixel lands on exactly one physical pixel. The previous mode is restored on disconnect, socket loss, triple-`Esc` and quit.
-- **Wake and screen saver.** When the overlay opens, the receiver declares user activity (held until dismiss) to wake the display, and `ScreensaverController.interruptIfRunning()` stops a running screen saver through `SACScreenSaverIsRunning` / `SACScreenSaverStopNow`, resolved at runtime from the private `login` framework and skipped if a future macOS drops them. `loginwindow` still enforces Screen Lock: an unlocked screen saver simply ends, while a password-protected one shows the macOS lock screen and is never bypassed. While the overlay is up, a `com.apple.screensaver.didstop` observer brings it back to the front.
+- **Wake and screen saver.** When the overlay opens, the receiver declares user activity (held until dismiss) to wake the display, and `ScreensaverController.interruptIfRunning()` stops a running screen saver through `SACScreenSaverIsRunning` / `SACScreenSaverStopNow`, resolved at runtime from the private `login` framework and skipped if a future macOS drops them. `loginwindow` still enforces Screen Lock: an unlocked screen saver simply ends, while a password-protected one shows the macOS lock screen and is never bypassed. While the overlay is up, `ScreensaverController` observes both `com.apple.screensaver.didstop` and `com.apple.screenIsUnlocked` and brings it back to the front; it only reacts after macOS has ended the screen saver or the user has unlocked, and never bypasses Screen Lock.
 
 ### 3.7 Coordinator Contracts for UI Apps (`RetinaLinkEngine`)
 
@@ -226,7 +226,7 @@ public struct StreamStats: Equatable, Sendable {
     public var codecLabel: String = "HEVC 4:4:4"
     public var isLosslessSettled: Bool = false
     public var linkSpeedMbps: Int?
-    public var isAudioStreaming: Bool = false  // footer shows "· Audio" while true
+    public var isAudioStreaming: Bool = false  // footer shows "Audio · " while true
 }
 
 public enum AudioRoutingMode: Equatable, Sendable {
@@ -328,9 +328,10 @@ An optional, output-only Core Audio HAL plug-in (`AudioServerPlugInDriverInterfa
   - `'RLcf'` (config, read/write): `active` (show or hide the device), `name` (e.g. `"iMac (RetinaLink)"`), optional `volume`, `muted`, `watchdogSeconds`.
   - `'RLdr'` (drain, read): `pcm` (Int16 LE interleaved stereo bytes), `timestampNs` of the first drained frame, `running` (an IO client is active), `droppedFrames`, `volume`, `muted`.
   - `'RLhb'` (heartbeat, read): `active`, `running`, `volume`, `muted`.
+- **Process-bound lease.** Activating the device through `'RLcf'` binds it to the calling process (`owner == client`, the PID the HAL passes in). An idle driver accepts the first local caller; while a lease is active, `'RLcf'` writes and `'RLdr'` drains from any other PID fail with `kAudioDevicePermissionsError`, so another app cannot drain the selected audio. This assumes a single-user local Mac: it keeps other processes from stealing the stream, not a hostile local user from racing an idle driver.
 - **Real-time path.** `DoIOOperation(WriteMix)` quantizes the mix to clamped Int16 at unity gain (volume is applied on the receiver) and pushes it into a preallocated lock-free C11 `<stdatomic.h>` SPSC ring of 16,384 frames. No locks, allocation or system calls on the IO thread; overflow drops the newest frames and counts them.
 - **3 s crash watchdog.** Every `'RLcf'`, `'RLdr'` or `'RLhb'` access refreshes a client heartbeat. If the sender stops touching the plug-in for `watchdogSeconds` (default 3 s) while active, the plug-in hides the device itself, so a crash or force quit never leaves a dead speaker in Sound.
-- **Sender side.** `HALAudioDriverClient` finds the plug-in (`TranslateBundleIDToPlugIn` for `<sender bundle ID>.audio` and `dev.retinalink.audio`, falling back to scanning `kAudioHardwarePropertyPlugInList` for `'RLcf'`). On connect `HALAudioCapturePipeline` activates the device as `"<Peer> (RetinaLink)"` without changing the default output, then drains `'RLdr'` every 5 ms while an app plays to it and polls `'RLhb'` every 500 ms otherwise. `audioStatus` is `.streaming` while the speaker is selected (default output or in use by an app) and `.readyToSelect(deviceName:)` otherwise. `setRetinaLinkAudioSelected(true)` saves the current output and makes the speaker the default; `false`, disconnect, sleep and quit put the saved output (or the built-in speakers) back before the device is deactivated.
+- **Sender side.** `HALAudioDriverClient` finds the plug-in (`TranslateBundleIDToPlugIn` for `<sender bundle ID>.audio` and `dev.retinalink.audio`, falling back to scanning `kAudioHardwarePropertyPlugInList` for `'RLcf'`). On connect `HALAudioCapturePipeline` (in `RetinaLinkEngine`, not `SenderAudioStream`) activates the device as `"<Peer> (RetinaLink)"` without changing the default output, then drains `'RLdr'` from the plug-in every 5 ms while an app plays to it and polls `'RLhb'` every 500 ms otherwise. A network handoff to the same receiver (Wi-Fi ↔ Direct Cable) keeps the lease and the speaker selection alive instead of deactivating the device. `audioStatus` is `.streaming` while the speaker is selected (default output or in use by an app) and `.readyToSelect(deviceName:)` otherwise. `setRetinaLinkAudioSelected(true)` saves the current output and makes the speaker the default; `false`, disconnect, sleep and quit put the saved output (or the built-in speakers) back before the device is deactivated.
 - **Echo-safe microphone switch.** If the speaker is the default output and any app starts using the microphone (idle `com.apple.CoreSpeech` excepted), the sender switches the default output to the built-in speakers so macOS echo cancellation hears the real output, and reports `.pausedForMicrophone(appName:)`. 1.5 s after the microphone goes idle it switches back, unless the user picked another output (such as AirPods) during the call.
 - **Zero TCC.** Apps hand the speaker their sound directly, so this mode needs no System Audio Recording or microphone permission.
 

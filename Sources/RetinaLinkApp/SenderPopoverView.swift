@@ -170,9 +170,19 @@ struct SenderPopoverView: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .labelsHidden()
-                .disabled(usesSpeaker && !isActive)
+                .disabled(usesSpeaker && !canToggleSpeaker)
         }
         .help(soundHelp)
+    }
+
+    /// The speaker switch works only once the speaker exists; turning it on while
+    /// `.unavailable` retries the connection.
+    private var canToggleSpeaker: Bool {
+        guard isActive else { return false }
+        switch coordinator.audioStatus {
+        case .readyToSelect, .streaming, .pausedForMicrophone, .unavailable: return true
+        case .off, .connecting, .permissionRequired, .pausedForOutputDevice: return false
+        }
     }
 
     private var soundIsOn: Binding<Bool> {
@@ -198,7 +208,7 @@ struct SenderPopoverView: View {
         switch coordinator.audioStatus {
         case .streaming, .connecting: "speaker.wave.2.fill"
         case .pausedForMicrophone: "mic.fill"
-        case .pausedForOutputDevice: usesSpeaker ? "speaker.slash" : "headphones"
+        case .pausedForOutputDevice: "headphones"
         case .off, .readyToSelect, .permissionRequired, .unavailable:
             soundIsOn.wrappedValue ? "speaker.wave.2" : "speaker.slash"
         }
@@ -208,15 +218,25 @@ struct SenderPopoverView: View {
     private var soundCaption: String? {
         switch coordinator.audioStatus {
         case .off:
-            usesSpeaker ? (isActive ? Self.choosePrompt(speakerName) : "“\(speakerName)” appears in Sound once you connect.") : nil
+            usesSpeaker ? (isActive ? "Connecting sound…" : "“\(speakerName)” appears in Sound once you connect.") : nil
         case .readyToSelect(let deviceName):
             usesSpeaker ? Self.choosePrompt(deviceName) : nil
         case .connecting:
             "Connecting sound…"
         case .streaming:
-            "Playing on \(usesSpeaker ? speakerName : displayName)"
+            if !usesSpeaker {
+                "Playing on \(displayName)"
+            } else if coordinator.isRetinaLinkAudioSelected {
+                coordinator.stats.isAudioStreaming ? "Playing on \(speakerName)" : "Sound goes to \(speakerName)"
+            } else {
+                "An app is playing on \(speakerName)"
+            }
         case .pausedForMicrophone(let appName):
-            "Sound stays on this Mac while \(appName ?? "an app") uses the microphone, so calls don't echo."
+            if usesSpeaker && !coordinator.isRetinaLinkAudioSelected {
+                "Paused while \(appName ?? "an app") uses the microphone, so calls don't echo."
+            } else {
+                "Sound stays on this Mac while \(appName ?? "an app") uses the microphone, so calls don't echo."
+            }
         case .pausedForOutputDevice(let deviceName):
             "Sound stays on \(deviceName) while it's selected."
         case .permissionRequired, .unavailable:

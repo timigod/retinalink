@@ -82,11 +82,12 @@ Open **RetinaLink** on the Mac whose screen you want to extend, allow Screen
 Recording once, and turn on the switch next to the receiver's name. The
 receiver never asks for any permission.
 
-For sound, run `scripts/install-audio-driver.sh` once on the sender. While
-you're connected, **<Receiver> (RetinaLink)** is then a speaker you can pick
-in Control Center → Sound, or with the **Sound** switch in RetinaLink's menu;
-it needs no permission. Without it, RetinaLink sends your built-in speakers'
-sound: macOS asks once to allow System Audio Recording, and if you decline,
+Optional: run `scripts/install-audio-driver.sh` once on the sender to add
+**<Receiver> (RetinaLink)** to macOS Sound output. While you're connected, it
+is a speaker you can pick in Control Center → Sound, or with the **Sound**
+switch in RetinaLink's menu; it needs no permission. Without it, RetinaLink
+still plays your built-in speakers' sound on the receiver using System Audio
+Recording: macOS asks once to allow it, and if you decline,
 video keeps streaming and the menu offers **Open Settings**. Sound starts
 again on its own when you come back from System Settings.
 
