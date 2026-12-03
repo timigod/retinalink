@@ -12,6 +12,16 @@ public enum SenderConnectionState: Equatable, Sendable {
     case error(String)
 }
 
+public enum AudioRoutingStatus: Equatable, Sendable {
+    case off
+    case connecting
+    case streaming
+    case pausedForMicrophone(appName: String?)
+    case pausedForOutputDevice(deviceName: String)
+    case permissionRequired
+    case unavailable(String)
+}
+
 public struct StreamStats: Equatable, Sendable {
     public var pixelWidth: Int = 0
     public var pixelHeight: Int = 0
@@ -60,10 +70,12 @@ public final class SenderCoordinator: ObservableObject {
         }
     }
     @Published public private(set) var audioError: String? = nil
+    @Published public private(set) var audioStatus: AudioRoutingStatus = .off
 
     private struct AudioRoute {
         let host: String
         let port: UInt16?
+        let controlVersion: UInt8?
         let peerName: String
     }
 
@@ -107,6 +119,7 @@ public final class SenderCoordinator: ObservableObject {
             for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification) {
                 guard let self else { return }
                 self.sleeping = false
+                self.audio.reevaluate()
                 self.considerPeers()
             }
         }
@@ -176,6 +189,9 @@ public final class SenderCoordinator: ObservableObject {
 
     public func refreshPermissionStatus() {
         hasScreenRecordingPermission = ScreenCapturePipeline.hasScreenRecordingPermission()
+        if audioStatus == .permissionRequired, sendAudio, activeAudioRoute != nil {
+            audio.reevaluate(retryPermission: true)
+        }
         if !hasScreenRecordingPermission || selectedPeer == nil { refreshIdleState() }
     }
 
@@ -297,7 +313,8 @@ public final class SenderCoordinator: ObservableObject {
         let config = SenderConfig(name: hostName, width: width, height: height, profile: profile,
                                   colorSpace: .displayP3,
                                   linkKind: session.effectiveLinkKind(receiverIngress: candidate.kind),
-                                  cursorMode: .overlay)
+                                  cursorMode: .overlay, audioControlVersion: hello.audioControlVersion)
+        session.advertisedAudioControlVersion = hello.audioControlVersion
         session.advertisedAudioPort = hello.supportsAudio == true && hello.audioPort != 0 ? hello.audioPort : nil
         if let frameSender {
             startedCandidate = candidate
@@ -352,7 +369,8 @@ public final class SenderCoordinator: ObservableObject {
                 guard let self, let frames, self.frameSender === frames else { return }
                 self.resumePeerID = nil
                 self.activeAudioRoute = session.remoteAddress.map {
-                    AudioRoute(host: $0, port: session.advertisedAudioPort, peerName: peer.name)
+                    AudioRoute(host: $0, port: session.advertisedAudioPort,
+                               controlVersion: session.advertisedAudioControlVersion, peerName: peer.name)
                 }
                 self.refreshAudio()
                 self.activeCandidate = self.startedCandidate ?? self.peers.first(where: { $0.id == peer.id })?.candidates
@@ -457,22 +475,33 @@ public final class SenderCoordinator: ObservableObject {
     }
 
     private func refreshAudio() {
-        stats.isAudioStreaming = false
-        audioError = nil
-        guard sendAudio, let route = activeAudioRoute else { audio.stop(); return }
-        guard let port = route.port else {
+        guard sendAudio, let route = activeAudioRoute else {
             audio.stop()
-            audioError = "This receiver does not support audio."
+            updateAudioStatus(.off)
             return
         }
-        audio.start(host: route.host, port: port, onStreaming: { [weak self] in
-            self?.stats.isAudioStreaming = true
-        }, onFailure: { [weak self] failure in
-            self?.stats.isAudioStreaming = false
-            self?.audioError = failure == .capture
-                ? "Allow System Audio Recording in System Settings to play sound on \(route.peerName)."
-                : "The audio connection to \(route.peerName) closed."
-        })
+        guard let port = route.port else {
+            audio.stop()
+            updateAudioStatus(.unavailable("This receiver does not support audio."))
+            return
+        }
+        audio.start(host: route.host, port: port, controlVersion: route.controlVersion, peerName: route.peerName) {
+            [weak self] status in
+            self?.updateAudioStatus(status)
+        }
+    }
+
+    private func updateAudioStatus(_ status: AudioRoutingStatus) {
+        audioStatus = status
+        stats.isAudioStreaming = status == .streaming
+        switch status {
+        case .permissionRequired:
+            audioError = "Allow System Audio Recording in System Settings to play sound on \(activeAudioRoute?.peerName ?? "the receiver")."
+        case .unavailable(let reason):
+            audioError = reason
+        default:
+            audioError = nil
+        }
     }
 
     private func refreshIdleState() {

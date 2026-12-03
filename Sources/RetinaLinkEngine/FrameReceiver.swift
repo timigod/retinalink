@@ -67,8 +67,12 @@ public final class FrameReceiver: @unchecked Sendable {
         AudioNetworkQueue.queue.async { [audio] in audio.accept(session) }
     }
 
-    func closeAudio() {
-        AudioNetworkQueue.queue.async { [audio] in audio.closePlayback() }
+    func configureAudioPlayback(_ playback: AudioPlaybackPipeline) {
+        AudioNetworkQueue.sync {
+            audio.onScopedControl = { control, onError in playback.receive(control, onError: onError) }
+            audio.onPacket = { playback.receive($0) }
+            audio.onDisconnect = { playback.stop() }
+        }
     }
 
     private let hello: ReceiverHello
@@ -102,7 +106,8 @@ public final class FrameReceiver: @unchecked Sendable {
                                                            physicalHeightMm: hello.physicalHeightMm,
                                                            panelIsHiDPI: hello.panelIsHiDPI,
                                                            supportsAudio: audioPort.map { $0 != 0 },
-                                                           audioPort: audioPort)))
+                                                           audioPort: audioPort,
+                                                           audioControlVersion: audioPort == nil ? nil : AudioControl.protocolVersion)))
             }
             session.onMessage = { [weak self, weak connection] message in
                 guard let self, let connection else { return }
@@ -150,8 +155,8 @@ public final class FrameReceiver: @unchecked Sendable {
         AudioNetworkQueue.sync { audio.updateVideoPeer(nil) }
     }
 
-    private func updateAudioRoute(_ address: String?) {
-        AudioNetworkQueue.queue.async { [audio] in audio.updateVideoPeer(address) }
+    private func updateAudioRoute(_ address: String?, controlVersion: UInt8? = nil) {
+        AudioNetworkQueue.queue.async { [audio] in audio.updateVideoPeer(address, controlVersion: controlVersion) }
     }
 
     static let overlayDismissed = "Receiver dismissed the overlay"
@@ -312,7 +317,7 @@ public final class FrameReceiver: @unchecked Sendable {
             if changedSession {
                 let previous = active
                 active = connection
-                updateAudioRoute(connection.session.remoteAddress)
+                updateAudioRoute(connection.session.remoteAddress, controlVersion: config.audioControlVersion)
                 previous?.superseded = true
                 previous?.session.disconnect(reason: "Receiver switched routes")
             }

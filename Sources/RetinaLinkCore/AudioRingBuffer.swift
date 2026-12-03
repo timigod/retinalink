@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Stereo PCM at 48 kHz. The owner serializes access. All render storage is
 /// allocated at initialization, and reads only write into caller-owned buffers.
@@ -120,5 +121,28 @@ public struct AudioRingBuffer: Sendable {
     private mutating func discard(_ count: Int) {
         head = (head + count) % Self.capacity
         bufferedFrames -= count
+    }
+}
+
+
+// Both the hardware and the loopback render from owned, preallocated storage.
+package final class RealtimeAudioRenderBuffer: Sendable {
+    package let ring: Mutex<AudioRingBuffer>
+
+    package init(_ initial: AudioRingBuffer = AudioRingBuffer()) {
+        ring = Mutex(initial)
+    }
+
+    /// Core Audio must never wait for a producer writing PCM.
+    @discardableResult
+    package func render(left: UnsafeMutableBufferPointer<Float>, right: UnsafeMutableBufferPointer<Float>) -> Bool {
+        let rendered = ring.withLockIfAvailable { ring in
+            ring.render(left: left, right: right)
+            return true
+        }
+        if rendered == true { return true }
+        for index in left.indices { left[index] = 0 }
+        for index in right.indices { right[index] = 0 }
+        return false
     }
 }

@@ -6,9 +6,18 @@ public final class TransportSession: @unchecked Sendable {
     private let connection: NWConnection
     private let executor: SessionExecutor
     private let carriesAudio: Bool
+    private let legacyAudioControl: Bool
+    // Set by the receiver before starting the socket. The video config
+    // determines how buffered controls are decoded once this peer is admitted.
+    var onAudioControlPayload: (@Sendable (Data) -> Void)?
     private var pendingAudioSends = 0
     private var endingAudio = false
     private var _advertisedAudioPort: UInt16?
+    var advertisedAudioControlVersion: UInt8? {
+        get { executor.sync { _advertisedAudioControlVersion } }
+        set { executor.sync { _advertisedAudioControlVersion = newValue } }
+    }
+    private var _advertisedAudioControlVersion: UInt8?
     var advertisedAudioPort: UInt16? {
         get { executor.sync { _advertisedAudioPort } }
         set { executor.sync { _advertisedAudioPort = newValue } }
@@ -84,6 +93,7 @@ public final class TransportSession: @unchecked Sendable {
     public init(candidate: EndpointCandidate) {
         executor = .video
         carriesAudio = false
+        legacyAudioControl = false
         connection = NWConnection(
             host: NWEndpoint.Host(candidate.host), port: NWEndpoint.Port(rawValue: candidate.port) ?? .any,
             using: Self.tcpParameters()
@@ -93,14 +103,19 @@ public final class TransportSession: @unchecked Sendable {
     }
 
     public convenience init(audioHost: String, port: UInt16) {
-        let connection = NWConnection(host: NWEndpoint.Host(audioHost), port: NWEndpoint.Port(rawValue: port) ?? .any,
-                                      using: Self.audioTCPParameters())
-        self.init(connection: connection, audio: true)
+        self.init(audioHost: audioHost, port: port, legacyAudioControl: false)
     }
 
-    package init(connection: NWConnection, audio: Bool = false) {
+    convenience init(audioHost: String, port: UInt16, legacyAudioControl: Bool) {
+        let connection = NWConnection(host: NWEndpoint.Host(audioHost), port: NWEndpoint.Port(rawValue: port) ?? .any,
+                                      using: Self.audioTCPParameters())
+        self.init(connection: connection, audio: true, legacyAudioControl: legacyAudioControl)
+    }
+
+    package init(connection: NWConnection, audio: Bool = false, legacyAudioControl: Bool = false) {
         self.connection = connection
         carriesAudio = audio
+        self.legacyAudioControl = legacyAudioControl
         executor = audio ? .audio : .video
         if audio { reader = FrameBufferReader(maxPayloadSize: 65_560) }
     }
@@ -162,7 +177,7 @@ public final class TransportSession: @unchecked Sendable {
             guard ready, !closed else { close(); return }
             guard !endingAudio else { return }
             endingAudio = true
-            enqueue(.audioControl(AudioControl(active: false, muted: false, volume: 0))) { [self] in close() }
+            enqueue(.audioControl(AudioControl(active: false, muted: false, volume: nil))) { [self] in close() }
             executor.queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.close() }
         }
     }
@@ -170,7 +185,13 @@ public final class TransportSession: @unchecked Sendable {
     private func enqueue(_ message: WireMessage, completion: (@Sendable () -> Void)?, tracksAudio: Bool = false) {
         guard !closed else { return }
         do {
-            let bytes = try message.frame(sequence: sequence).encoded()
+            let frame: WireFrame
+            if legacyAudioControl, case .audioControl(let control) = message {
+                frame = WireFrame(type: .audioControl, sequence: sequence, payload: control.encoded(legacy: true))
+            } else {
+                frame = try message.frame(sequence: sequence)
+            }
+            let bytes = try frame.encoded()
             sequence &+= 1
             connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
@@ -235,6 +256,7 @@ public final class TransportSession: @unchecked Sendable {
             connection.cancel()
             let callback = onClose
             onMessage = nil
+            onAudioControlPayload = nil
             onClose = nil
             onReady = nil
             onRTT = nil
@@ -264,7 +286,11 @@ public final class TransportSession: @unchecked Sendable {
                 if let data {
                     for frame in try reader.append(data) {
                         guard !closed else { return }
-                        try handle(WireMessage(frame: frame))
+                        if frame.type == .audioControl, let onAudioControlPayload {
+                            onAudioControlPayload(frame.payload)
+                        } else {
+                            try handle(WireMessage(frame: frame))
+                        }
                     }
                 }
             } catch {

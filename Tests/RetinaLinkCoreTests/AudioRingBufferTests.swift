@@ -62,6 +62,58 @@ final class AudioRingBufferTests: XCTestCase {
         XCTAssertEqual(render(&ring, 96).right[95], -0.25)
     }
 
+    func testCaptureSPSCWrapsAndBoundsOverflow() {
+        let ring = AudioCaptureRing(capacity: 4)
+        let input: [Float] = [1, -1, 2, -2, 3, -3, 4, -4, 5, -5]
+        input.withUnsafeBufferPointer { pcm in
+            XCTAssertEqual(ring.write(left: pcm.baseAddress!, right: pcm.baseAddress! + 1, stride: 2, frames: 5,
+                                      timestampNs: 500, nanosecondsPerFrame: 20), 4)
+        }
+        let left = UnsafeMutablePointer<Float>.allocate(capacity: 4)
+        let right = UnsafeMutablePointer<Float>.allocate(capacity: 4)
+        defer { left.deallocate(); right.deallocate() }
+        XCTAssertEqual(ring.read(left: left, right: right, frames: 2), 2)
+        XCTAssertEqual(left[1], 2)
+        XCTAssertEqual(right[1], -2)
+        input.withUnsafeBufferPointer { pcm in
+            XCTAssertEqual(ring.write(left: pcm.baseAddress! + 8, right: pcm.baseAddress! + 9, stride: 2, frames: 1), 1)
+        }
+        var timestamp: UInt64 = 0
+        XCTAssertEqual(ring.read(left: left, right: right, frames: 4, firstTimestamp: &timestamp), 3)
+        XCTAssertEqual(timestamp, 540)
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: left, count: 3)), [3, 4, 5])
+        XCTAssertEqual(Array(UnsafeBufferPointer(start: right, count: 3)), [-3, -4, -5])
+        XCTAssertEqual(ring.read(left: left, right: right, frames: 4), 0)
+    }
+
+    func testRealtimeRenderReturnsSilenceWhenProducerHoldsLock() {
+        let buffer = RealtimeAudioRenderBuffer()
+        let producerEntered = DispatchSemaphore(value: 0)
+        let releaseProducer = DispatchSemaphore(value: 0)
+        let producer = DispatchGroup()
+        producer.enter()
+        DispatchQueue.global().async {
+            buffer.ring.withLock { _ in
+                producerEntered.signal()
+                _ = releaseProducer.wait(timeout: .now() + .seconds(2))
+            }
+            producer.leave()
+        }
+        defer {
+            releaseProducer.signal()
+            producer.wait()
+        }
+        XCTAssertEqual(producerEntered.wait(timeout: .now() + .seconds(2)), .success)
+        var left: [Float] = [1, 1]
+        var right: [Float] = [1, 1]
+        let rendered = left.withUnsafeMutableBufferPointer { l in
+            right.withUnsafeMutableBufferPointer { r in buffer.render(left: l, right: r) }
+        }
+        XCTAssertFalse(rendered)
+        XCTAssertEqual(left, [0, 0])
+        XCTAssertEqual(right, [0, 0])
+    }
+
     private func pcm(_ frames: Int, left: Int16, right: Int16) -> Data {
         var bytes = Data(capacity: frames * 4)
         for _ in 0..<frames {
