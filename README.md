@@ -24,13 +24,18 @@ as sharp as it is on the receiver's own desktop.
   `Direct Cable` > `Wired LAN` > `Wi-Fi` and hot-swapped live as cables come
   and go. If a direct cable has negotiated USB 2.0 speed (common with charging
   cables), the link tooltip tells you to use a USB 3 or Thunderbolt cable.
-- **Low-latency lossless audio.** Sound plays on the receiver Mac as 48 kHz
-  stereo PCM over its own voice-priority channel, so a lossless video settle
-  never makes it stutter. The sender's own speakers are muted at the Core
-  Audio level while streaming, so there is no echo. Your keyboard volume and
-  mute keys control the receiver, whose speakers are unmuted while streaming
-  and set back as they were when you disconnect. Turn it off with the Sound
-  switch in the menu.
+- **Low-latency sound.** Sound plays on the receiver Mac as uncompressed
+  48 kHz 16-bit stereo PCM over its own voice-priority channel, so a lossless
+  video settle never makes it stutter. RetinaLink only takes the sound headed
+  for your Mac's built-in speakers. Whenever any app uses the microphone (a
+  call, a voice note, dictation), or you switch to AirPods, headphones or
+  another output, sound stays on your Mac until that ends. Calls keep macOS's
+  own echo cancellation, and private audio stays in your headphones. The menu
+  shows where sound is playing right now. Your keyboard volume and mute keys
+  control the receiver; if the sender's volume can't be read, the receiver's
+  volume is left as it is. The receiver's speakers are unmuted while
+  streaming and set back as they were when you disconnect. Turn sound off
+  with the Sound switch in the menu.
 - **Apple Silicon and Intel.** Sender and receiver agree on the best hardware
   HEVC profile both Macs support, and the lossless settle works on all of them.
 - **Built for daily use.** Multi-display receivers (pick which screen to use),
@@ -44,6 +49,10 @@ as sharp as it is on the receiver's own desktop.
 - Xcode or the Swift 6 command-line tools to build.
 - Both Macs on the same network, or joined by a Thunderbolt/USB-C cable
   (Thunderbolt Bridge).
+
+> **Trusted local networks only.** Video, cursor and sound travel
+> unencrypted over local TCP and UDP. Use RetinaLink on a direct cable or a
+> network you trust, not on public or shared Wi-Fi.
 
 ## Build and install
 
@@ -62,8 +71,9 @@ scripts/install-receiver.sh me@studio.local  # …on another Mac over SSH
 Open **RetinaLink** on the Mac whose screen you want to extend, allow Screen
 Recording once, and turn on the switch next to the receiver's name. The first
 time sound streams, macOS asks once to allow System Audio Recording; if you
-decline, video keeps streaming and the menu offers **Open Settings**. The
-receiver never asks for any permission.
+decline, video keeps streaming and the menu offers **Open Settings**. Sound
+starts again on its own when you come back from System Settings. The receiver
+never asks for any permission.
 
 Build options:
 
@@ -78,7 +88,7 @@ Environment:
 
 | Variable | Meaning |
 | --- | --- |
-| `SIGN_IDENTITY` | A codesign identity such as `Developer ID Application: Your Name (TEAMID)`. Unset means ad hoc. A stable identity keeps the Screen Recording grant across rebuilds. |
+| `SIGN_IDENTITY` | A codesign identity such as `Developer ID Application: Your Name (TEAMID)`. Unset means ad hoc. A stable identity keeps both the Screen Recording and System Audio Recording grants across rebuilds. |
 | `BUNDLE_ID_PREFIX` | Sender bundle ID; the receiver appends `.receiver`. Default `dev.retinalink`. Use the same value for `install-receiver.sh`. |
 | `SSH_OPTS` | Extra `ssh` options for `install-receiver.sh`, e.g. `"-p 2222"`. |
 
