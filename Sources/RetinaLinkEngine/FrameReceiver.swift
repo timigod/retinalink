@@ -49,6 +49,28 @@ public final class FrameReceiver: @unchecked Sendable {
     public var submittedFrames: Int { _submittedFrames }
     public var activeSession: TransportSession? { MediaQueue.sync { active?.session } }
 
+    private let audio = AudioReceiverConnections()
+    public var onAudioPacket: (@Sendable (AudioPacket) -> Void)? {
+        get { AudioNetworkQueue.sync { audio.onPacket } }
+        set { AudioNetworkQueue.sync { audio.onPacket = newValue } }
+    }
+    public var onAudioControl: (@Sendable (AudioControl) -> Void)? {
+        get { AudioNetworkQueue.sync { audio.onControl } }
+        set { AudioNetworkQueue.sync { audio.onControl = newValue } }
+    }
+    public var onAudioDisconnect: (@Sendable () -> Void)? {
+        get { AudioNetworkQueue.sync { audio.onDisconnect } }
+        set { AudioNetworkQueue.sync { audio.onDisconnect = newValue } }
+    }
+
+    public func acceptAudio(_ session: TransportSession) {
+        AudioNetworkQueue.queue.async { [audio] in audio.accept(session) }
+    }
+
+    func closeAudio() {
+        AudioNetworkQueue.queue.async { [audio] in audio.closePlayback() }
+    }
+
     private let hello: ReceiverHello
     private let output: DecoderOutput
     private let acceptsConfig: @Sendable (SenderConfig, TransportSession) -> Bool
@@ -62,7 +84,7 @@ public final class FrameReceiver: @unchecked Sendable {
         self.acceptsConfig = acceptsConfig
     }
 
-    public func accept(_ session: TransportSession, cursorPort: UInt16?, addresses: [EndpointCandidate]) {
+    public func accept(_ session: TransportSession, cursorPort: UInt16?, addresses: [EndpointCandidate], audioPort: UInt16? = nil) {
         MediaQueue.sync {
             guard connections.count < 12 else { session.close(reason: "Receiver connection limit"); return }
             let connection = Connection(session)
@@ -78,7 +100,9 @@ public final class FrameReceiver: @unchecked Sendable {
                                                            supportedProfiles: hello.supportedProfiles,
                                                            physicalWidthMm: hello.physicalWidthMm,
                                                            physicalHeightMm: hello.physicalHeightMm,
-                                                           panelIsHiDPI: hello.panelIsHiDPI)))
+                                                           panelIsHiDPI: hello.panelIsHiDPI,
+                                                           supportsAudio: audioPort.map { $0 != 0 },
+                                                           audioPort: audioPort)))
             }
             session.onMessage = { [weak self, weak connection] message in
                 guard let self, let connection else { return }
@@ -89,6 +113,7 @@ public final class FrameReceiver: @unchecked Sendable {
                 connections[id] = nil
                 if active === connection {
                     active = nil
+                    updateAudioRoute(nil)
                     onDisconnect?()
                 }
             }
@@ -109,6 +134,7 @@ public final class FrameReceiver: @unchecked Sendable {
 
     public func dropConnections() {
         MediaQueue.sync {
+            updateAudioRoute(nil)
             for connection in Array(connections.values) { connection.session.close(reason: "Receiver stopped") }
         }
     }
@@ -121,6 +147,11 @@ public final class FrameReceiver: @unchecked Sendable {
                 connection.session.disconnect(reason: Self.overlayDismissed)
             }
         }
+        AudioNetworkQueue.sync { audio.updateVideoPeer(nil) }
+    }
+
+    private func updateAudioRoute(_ address: String?) {
+        AudioNetworkQueue.queue.async { [audio] in audio.updateVideoPeer(address) }
     }
 
     static let overlayDismissed = "Receiver dismissed the overlay"
@@ -281,6 +312,7 @@ public final class FrameReceiver: @unchecked Sendable {
             if changedSession {
                 let previous = active
                 active = connection
+                updateAudioRoute(connection.session.remoteAddress)
                 previous?.superseded = true
                 previous?.session.disconnect(reason: "Receiver switched routes")
             }

@@ -4,6 +4,15 @@ import RetinaLinkCore
 
 public final class TransportSession: @unchecked Sendable {
     private let connection: NWConnection
+    private let executor: SessionExecutor
+    private let carriesAudio: Bool
+    private var pendingAudioSends = 0
+    private var endingAudio = false
+    private var _advertisedAudioPort: UInt16?
+    var advertisedAudioPort: UInt16? {
+        get { executor.sync { _advertisedAudioPort } }
+        set { executor.sync { _advertisedAudioPort = newValue } }
+    }
     private var cursorConnection: NWConnection?
     private var reader = FrameBufferReader()
     private var sequence: UInt32 = 0
@@ -13,34 +22,34 @@ public final class TransportSession: @unchecked Sendable {
     private var started = false
     private var ready = false
 
-    @MediaValue private var _onReady: (@Sendable () -> Void)?
+    private var _onReady: (@Sendable () -> Void)?
     public var onReady: (@Sendable () -> Void)? {
-        get { _onReady }
-        set { _onReady = newValue }
+        get { executor.sync { _onReady } }
+        set { executor.sync { _onReady = newValue } }
     }
-    @MediaValue private var _onMessage: (@Sendable (WireMessage) -> Void)?
+    private var _onMessage: (@Sendable (WireMessage) -> Void)?
     public var onMessage: (@Sendable (WireMessage) -> Void)? {
-        get { _onMessage }
-        set { _onMessage = newValue }
+        get { executor.sync { _onMessage } }
+        set { executor.sync { _onMessage = newValue } }
     }
-    @MediaValue private var _onClose: (@Sendable (String) -> Void)?
+    private var _onClose: (@Sendable (String) -> Void)?
     public var onClose: (@Sendable (String) -> Void)? {
-        get { _onClose }
-        set { _onClose = newValue }
+        get { executor.sync { _onClose } }
+        set { executor.sync { _onClose = newValue } }
     }
-    @MediaValue private var _onRTT: (@Sendable (Double) -> Void)?
+    private var _onRTT: (@Sendable (Double) -> Void)?
     public var onRTT: (@Sendable (Double) -> Void)? {
-        get { _onRTT }
-        set { _onRTT = newValue }
+        get { executor.sync { _onRTT } }
+        set { executor.sync { _onRTT = newValue } }
     }
-    @MediaValue private var _roundTripMs: Double?
+    private var _roundTripMs: Double?
     public var roundTripMs: Double? {
-        get { _roundTripMs }
-        set { _roundTripMs = newValue }
+        get { executor.sync { _roundTripMs } }
+        set { executor.sync { _roundTripMs = newValue } }
     }
-    var smoothedRoundTripMs: Double? { MediaQueue.sync { smoothedRTT } }
+    var smoothedRoundTripMs: Double? { executor.sync { smoothedRTT } }
     private var smoothedRTT: Double?
-    var isClosed: Bool { MediaQueue.sync { closed } }
+    var isClosed: Bool { executor.sync { closed } }
     var localAddress: String? { connection.currentPath?.localEndpoint.flatMap(Self.address) }
     public var remoteAddress: String? {
         Self.address(connection.currentPath?.remoteEndpoint ?? connection.endpoint)
@@ -73,6 +82,8 @@ public final class TransportSession: @unchecked Sendable {
     }
 
     public init(candidate: EndpointCandidate) {
+        executor = .video
+        carriesAudio = false
         connection = NWConnection(
             host: NWEndpoint.Host(candidate.host), port: NWEndpoint.Port(rawValue: candidate.port) ?? .any,
             using: Self.tcpParameters()
@@ -81,24 +92,38 @@ public final class TransportSession: @unchecked Sendable {
         roundTripMs = candidate.rttMs
     }
 
-    init(connection: NWConnection) { self.connection = connection }
+    public convenience init(audioHost: String, port: UInt16) {
+        let connection = NWConnection(host: NWEndpoint.Host(audioHost), port: NWEndpoint.Port(rawValue: port) ?? .any,
+                                      using: Self.audioTCPParameters())
+        self.init(connection: connection, audio: true)
+    }
 
-    static func tcpParameters() -> NWParameters {
+    package init(connection: NWConnection, audio: Bool = false) {
+        self.connection = connection
+        carriesAudio = audio
+        executor = audio ? .audio : .video
+        if audio { reader = FrameBufferReader(maxPayloadSize: 65_560) }
+    }
+
+    package static func tcpParameters() -> NWParameters { tcpParameters(serviceClass: .interactiveVideo) }
+    public static func audioTCPParameters() -> NWParameters { tcpParameters(serviceClass: .interactiveVoice) }
+
+    private static func tcpParameters(serviceClass: NWParameters.ServiceClass) -> NWParameters {
         let options = NWProtocolTCP.Options()
         options.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: options)
         parameters.includePeerToPeer = true
-        parameters.serviceClass = .interactiveVideo
+        parameters.serviceClass = serviceClass
         return parameters
     }
 
     public func start(heartbeats: Bool = true) {
-        MediaQueue.sync {
+        executor.sync {
             guard !started, !closed else { return }
             started = true
             connection.stateUpdateHandler = { [weak self] state in self?.handle(state, heartbeats: heartbeats) }
-            connection.start(queue: MediaQueue.queue)
-            let timer = DispatchSource.makeTimerSource(queue: MediaQueue.queue)
+            connection.start(queue: executor.queue)
+            let timer = DispatchSource.makeTimerSource(queue: executor.queue)
             timer.schedule(deadline: .now() + .milliseconds(750), repeating: .milliseconds(750))
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
@@ -115,16 +140,42 @@ public final class TransportSession: @unchecked Sendable {
     }
 
     public func send(_ message: WireMessage) {
-        MediaQueue.sync { enqueue(message, completion: nil) }
+        executor.sync {
+            guard !endingAudio else { return }
+            enqueue(message, completion: nil)
+        }
     }
 
-    private func enqueue(_ message: WireMessage, completion: (@Sendable () -> Void)?) {
+    // Called off the hardware callback. Bound the socket backlog to 80 ms
+    // of 10 ms packets and retire a stalled route instead of replaying stale audio.
+    package func sendAudio(_ packet: AudioPacket) {
+        executor.sync {
+            guard carriesAudio, ready, !closed, !endingAudio else { return }
+            guard pendingAudioSends < 8 else { close(reason: "Audio connection is congested"); return }
+            pendingAudioSends += 1
+            enqueue(.audioPacket(packet), completion: nil, tracksAudio: true)
+        }
+    }
+
+    package func finishAudio() {
+        executor.sync {
+            guard ready, !closed else { close(); return }
+            guard !endingAudio else { return }
+            endingAudio = true
+            enqueue(.audioControl(AudioControl(active: false, muted: false, volume: 0))) { [self] in close() }
+            executor.queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.close() }
+        }
+    }
+
+    private func enqueue(_ message: WireMessage, completion: (@Sendable () -> Void)?, tracksAudio: Bool = false) {
         guard !closed else { return }
         do {
             let bytes = try message.frame(sequence: sequence).encoded()
             sequence &+= 1
             connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
-                if let error { self?.close(reason: error.localizedDescription) }
+                guard let self else { return }
+                if tracksAudio { self.pendingAudioSends -= 1 }
+                if let error { self.close(reason: error.localizedDescription) }
             })
             if let completion {
                 connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
@@ -140,18 +191,18 @@ public final class TransportSession: @unchecked Sendable {
     }
 
     public func configureCursor(port: UInt16?) {
-        MediaQueue.sync {
+        executor.sync {
             cursorConnection?.cancel()
             cursorConnection = nil
             guard !closed, let port, let nwPort = NWEndpoint.Port(rawValue: port), let remoteAddress else { return }
             let cursor = NWConnection(host: NWEndpoint.Host(remoteAddress), port: nwPort, using: .udp)
             cursorConnection = cursor
-            cursor.start(queue: MediaQueue.queue)
+            cursor.start(queue: executor.queue)
         }
     }
 
     public func sendCursor(_ position: CursorPosition) {
-        MediaQueue.sync {
+        executor.sync {
             guard let cursorConnection, case .ready = cursorConnection.state else {
                 send(.cursorPosition(position))
                 return
@@ -166,14 +217,14 @@ public final class TransportSession: @unchecked Sendable {
     }
 
     public func disconnect(reason: String = "Disconnected") {
-        MediaQueue.sync {
+        executor.sync {
             guard ready else { close(reason: reason); return }
             enqueue(.disconnect(DisconnectReason(reason: reason))) { [weak self] in self?.close(reason: reason) }
         }
     }
 
     public func close(reason: String = "Connection closed") {
-        MediaQueue.sync {
+        executor.sync {
             guard !closed else { return }
             closed = true
             heartbeatTimer?.cancel()
@@ -229,6 +280,12 @@ public final class TransportSession: @unchecked Sendable {
     }
 
     private func handle(_ message: WireMessage) throws {
+        if carriesAudio {
+            switch message {
+            case .audioPacket, .audioControl, .heartbeat, .disconnect: break
+            default: throw WireError.malformedPayload
+            }
+        }
         switch message {
         case .heartbeat(let beat):
             let now = DispatchTime.now().uptimeNanoseconds
@@ -256,5 +313,23 @@ public final class TransportSession: @unchecked Sendable {
         heartbeatTimer?.cancel()
         cursorConnection?.cancel()
         connection.cancel()
+    }
+}
+
+
+private final class SessionExecutor: @unchecked Sendable {
+    static let video = SessionExecutor(queue: MediaQueue.queue, usesMediaQueue: true)
+    static let audio = SessionExecutor(queue: AudioNetworkQueue.queue, usesMediaQueue: false)
+    let queue: DispatchQueue
+    private let usesMediaQueue: Bool
+
+    init(queue: DispatchQueue, usesMediaQueue: Bool) {
+        self.queue = queue
+        self.usesMediaQueue = usesMediaQueue
+    }
+
+    func sync<T>(_ body: () -> T) -> T {
+        if usesMediaQueue { return MediaQueue.sync(body) }
+        return AudioNetworkQueue.sync(body)
     }
 }

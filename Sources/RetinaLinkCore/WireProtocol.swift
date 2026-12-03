@@ -6,7 +6,7 @@ public enum WireError: Error, Equatable {
 
 public enum MessageType: UInt8, CaseIterable, Sendable {
     case receiverHello = 1, senderConfig, videoFrame, frameAck, cursorImage, cursorPosition
-    case heartbeat, requestKeyframe, disconnect, losslessFrame
+    case heartbeat, requestKeyframe, disconnect, losslessFrame, audioPacket, audioControl
 }
 
 public struct WireFrame: Equatable, Sendable {
@@ -43,7 +43,11 @@ public struct FrameBufferReader: Sendable {
     private var buffer = Data()
     private var offset = 0
 
-    public init() {}
+    private let maxPayloadSize: Int
+
+    public init(maxPayloadSize: Int = WireFrame.maxPayloadSize) {
+        self.maxPayloadSize = min(WireFrame.maxPayloadSize, maxPayloadSize)
+    }
 
     public mutating func append(_ data: Data) throws -> [WireFrame] {
         buffer.append(data)
@@ -55,7 +59,7 @@ public struct FrameBufferReader: Sendable {
             let flags = try header.get(UInt8.self)
             _ = try header.get(UInt16.self)
             let length = try Int(header.get(UInt32.self))
-            guard length <= WireFrame.maxPayloadSize else { throw WireError.oversizedPayload }
+            guard length <= maxPayloadSize else { throw WireError.oversizedPayload }
             let sequence = try header.get(UInt32.self)
             guard buffer.count - offset - WireFrame.headerSize >= length else { break }
             let payload = try header.take(length)
@@ -113,11 +117,14 @@ public struct ReceiverHello: Codable, Equatable, Sendable {
     public let physicalWidthMm: Double?
     public let physicalHeightMm: Double?
     public let panelIsHiDPI: Bool?
+    public let supportsAudio: Bool?
+    public let audioPort: UInt16?
 
     public init(name: String, panelPixelWidth: Int, panelPixelHeight: Int, cursorPort: UInt16?,
                 ingressKind: LinkKind? = nil, supportsLossless: Bool? = nil, losslessVersion: UInt8? = nil,
                 supportedProfiles: [HEVCProfile]? = nil, physicalWidthMm: Double? = nil,
-                physicalHeightMm: Double? = nil, panelIsHiDPI: Bool? = nil) {
+                physicalHeightMm: Double? = nil, panelIsHiDPI: Bool? = nil,
+                supportsAudio: Bool? = nil, audioPort: UInt16? = nil) {
         self.name = name
         self.panelPixelWidth = panelPixelWidth
         self.panelPixelHeight = panelPixelHeight
@@ -129,6 +136,8 @@ public struct ReceiverHello: Codable, Equatable, Sendable {
         self.physicalWidthMm = physicalWidthMm
         self.physicalHeightMm = physicalHeightMm
         self.panelIsHiDPI = panelIsHiDPI
+        self.supportsAudio = supportsAudio
+        self.audioPort = audioPort
     }
 }
 
@@ -369,6 +378,8 @@ public enum WireMessage: Equatable, Sendable {
     case requestKeyframe
     case disconnect(DisconnectReason)
     case losslessFrame(LosslessFrame)
+    case audioPacket(AudioPacket)
+    case audioControl(AudioControl)
 
     public func frame(sequence: UInt32 = 0) throws -> WireFrame {
         let body: (MessageType, Data)
@@ -382,6 +393,8 @@ public enum WireMessage: Equatable, Sendable {
         case .heartbeat(let value): body = (.heartbeat, value.encoded())
         case .requestKeyframe: body = (.requestKeyframe, Data())
         case .losslessFrame(let value): body = (.losslessFrame, try value.encoded())
+        case .audioPacket(let value): body = (.audioPacket, try value.encoded())
+        case .audioControl(let value): body = (.audioControl, value.encoded())
         case .disconnect(let value): body = (.disconnect, try JSONEncoder().encode(value))
         }
         return WireFrame(type: body.0, sequence: sequence, payload: body.1)
@@ -401,6 +414,8 @@ public enum WireMessage: Equatable, Sendable {
             guard data.isEmpty else { throw WireError.malformedPayload }
             self = .requestKeyframe
         case .losslessFrame: self = .losslessFrame(try LosslessFrame(decoding: data))
+        case .audioPacket: self = .audioPacket(try AudioPacket(decoding: data))
+        case .audioControl: self = .audioControl(try AudioControl(decoding: data))
         case .disconnect: self = .disconnect(try Self.json(DisconnectReason.self, data))
         }
     }
@@ -571,5 +586,93 @@ public struct LosslessFrame: Equatable, Sendable {
         guard reader.remaining == 0 else { throw WireError.malformedPayload }
         self.patches = patches
         try validate()
+    }
+}
+
+public enum AudioFormat: UInt8, Equatable, Sendable {
+    case pcmInt16Interleaved = 0
+}
+
+public struct AudioPacket: Equatable, Sendable {
+    public let sequence: UInt64
+    public let timestampNs: UInt64
+    public let sampleRate: UInt32
+    public let channels: UInt8
+    public let format: AudioFormat
+    public let pcmBytes: Data
+
+    public init(sequence: UInt64, timestampNs: UInt64, sampleRate: UInt32, channels: UInt8,
+                format: AudioFormat = .pcmInt16Interleaved, pcmBytes: Data) {
+        self.sequence = sequence
+        self.timestampNs = timestampNs
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.format = format
+        self.pcmBytes = pcmBytes
+    }
+
+    private var isValid: Bool {
+        (8_000...192_000).contains(sampleRate) && (1...2).contains(channels) &&
+            !pcmBytes.isEmpty && pcmBytes.count <= 65_536 && pcmBytes.count.isMultiple(of: Int(channels) * 2)
+    }
+
+    public func encoded() throws -> Data {
+        guard isValid else { throw WireError.malformedPayload }
+        var writer = WireWriter(capacity: 24 + pcmBytes.count)
+        writer.put(sequence)
+        writer.put(timestampNs)
+        writer.put(sampleRate)
+        writer.put(channels)
+        writer.put(format.rawValue)
+        writer.put(UInt16(0))
+        writer.data.append(pcmBytes)
+        return writer.data
+    }
+
+    public init(decoding data: Data) throws {
+        guard (25...65_560).contains(data.count) else { throw WireError.malformedPayload }
+        var reader = WireReader(data)
+        sequence = try reader.get(UInt64.self)
+        timestampNs = try reader.get(UInt64.self)
+        sampleRate = try reader.get(UInt32.self)
+        channels = try reader.get(UInt8.self)
+        guard let format = AudioFormat(rawValue: try reader.get(UInt8.self)),
+              try reader.get(UInt16.self) == 0 else { throw WireError.malformedPayload }
+        self.format = format
+        pcmBytes = try reader.take(reader.remaining)
+        guard isValid else { throw WireError.malformedPayload }
+    }
+}
+
+public struct AudioControl: Equatable, Sendable {
+    public let active: Bool
+    public let muted: Bool
+    public let volume: Float
+
+    public init(active: Bool, muted: Bool, volume: Float) {
+        self.active = active
+        self.muted = muted
+        self.volume = volume.isNaN ? 0 : min(1, max(0, volume))
+    }
+
+    public func encoded() -> Data {
+        var writer = WireWriter(capacity: 8)
+        writer.put(UInt8((active ? 1 : 0) | (muted ? 2 : 0)))
+        writer.put(UInt8(0))
+        writer.put(UInt16(0))
+        writer.put(volume.bitPattern)
+        return writer.data
+    }
+
+    public init(decoding data: Data) throws {
+        guard data.count == 8 else { throw WireError.malformedPayload }
+        var reader = WireReader(data)
+        let flags = try reader.get(UInt8.self)
+        guard flags & 0xfc == 0, try reader.get(UInt8.self) == 0, try reader.get(UInt16.self) == 0
+        else { throw WireError.malformedPayload }
+        volume = Float(bitPattern: try reader.get(UInt32.self))
+        guard volume.isFinite, (0...1).contains(volume) else { throw WireError.malformedPayload }
+        active = flags & 1 != 0
+        muted = flags & 2 != 0
     }
 }

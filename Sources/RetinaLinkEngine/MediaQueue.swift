@@ -29,3 +29,22 @@ final class MediaValue<Value: Sendable> {
         set { MediaQueue.sync { value = newValue } }
     }
 }
+
+
+enum AudioNetworkQueue {
+    private static let identity = Identity()
+    static let queue: DispatchQueue = {
+        let queue = DispatchQueue(label: "RetinaLink.audio.network", qos: .userInteractive)
+        queue.setSpecific(key: identity.key, value: 1)
+        return queue
+    }()
+
+    private final class Identity: @unchecked Sendable {
+        let key = DispatchSpecificKey<UInt8>()
+    }
+
+    static func sync<T>(_ action: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: identity.key) != nil { return action() }
+        return queue.sync(execute: action)
+    }
+}

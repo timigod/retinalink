@@ -24,6 +24,7 @@ public struct StreamStats: Equatable, Sendable {
     public var bitrateMbps: Double = 0
     public var linkKind: LinkKind = .wifi
     public var isLosslessSettled: Bool = false
+    public var isAudioStreaming: Bool = false
     public var linkSpeedMbps: Int? = nil
     public var codecLabel: String = "HEVC 4:4:4"
 
@@ -51,6 +52,23 @@ public final class SenderCoordinator: ObservableObject {
         didSet { LoginItem.set(launchAtLogin) }
     }
     @Published public private(set) var hasScreenRecordingPermission = false
+
+    @Published public var sendAudio: Bool = UserDefaults.standard.object(forKey: "retinalink.sendAudio") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(sendAudio, forKey: "retinalink.sendAudio")
+            if sendAudio != oldValue { refreshAudio() }
+        }
+    }
+    @Published public private(set) var audioError: String? = nil
+
+    private struct AudioRoute {
+        let host: String
+        let port: UInt16?
+        let peerName: String
+    }
+
+    private let audio = SenderAudioStream()
+    private var activeAudioRoute: AudioRoute?
 
     private let discovery = LinkDiscovery()
     private let capture = ScreenCapturePipeline()
@@ -169,6 +187,12 @@ public final class SenderCoordinator: ObservableObject {
 
     public func openScreenRecordingSettings() { ScreenCapturePipeline.openScreenRecordingSettings() }
 
+    public func openAudioCaptureSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     public func shutdown() {
         running = false
         wakeNotifications?.cancel()
@@ -274,6 +298,7 @@ public final class SenderCoordinator: ObservableObject {
                                   colorSpace: .displayP3,
                                   linkKind: session.effectiveLinkKind(receiverIngress: candidate.kind),
                                   cursorMode: .overlay)
+        session.advertisedAudioPort = hello.supportsAudio == true && hello.audioPort != 0 ? hello.audioPort : nil
         if let frameSender {
             startedCandidate = candidate
             session.configureCursor(port: hello.cursorPort)
@@ -326,7 +351,12 @@ public final class SenderCoordinator: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, let frames, self.frameSender === frames else { return }
                 self.resumePeerID = nil
-                self.activeCandidate = self.startedCandidate
+                self.activeAudioRoute = session.remoteAddress.map {
+                    AudioRoute(host: $0, port: session.advertisedAudioPort, peerName: peer.name)
+                }
+                self.refreshAudio()
+                self.activeCandidate = self.startedCandidate ?? self.peers.first(where: { $0.id == peer.id })?.candidates
+                    .first(where: { $0.host == session.remoteAddress && $0.kind == kind })
                 self.startedCandidate = nil
                 self.graceTask?.cancel()
                 self.graceTask = nil
@@ -382,6 +412,8 @@ public final class SenderCoordinator: ObservableObject {
 
     private func reconnect(peer: DiscoveredPeer, reason: String) {
         guard selectedPeerID == peer.id else { return }
+        activeAudioRoute = nil
+        refreshAudio()
         activeCandidate = nil
         startedCandidate = nil
         routeTask?.cancel()
@@ -407,6 +439,8 @@ public final class SenderCoordinator: ObservableObject {
         graceTask = nil
         statsTask?.cancel()
         statsTask = nil
+        activeAudioRoute = nil
+        refreshAudio()
         cursor.stop()
         frameSender?.stop()
         frameSender = nil
@@ -420,6 +454,25 @@ public final class SenderCoordinator: ObservableObject {
         selectedPresetIndex = 0
         stats = StreamStats()
         measurementStart = DispatchTime.now().uptimeNanoseconds
+    }
+
+    private func refreshAudio() {
+        stats.isAudioStreaming = false
+        audioError = nil
+        guard sendAudio, let route = activeAudioRoute else { audio.stop(); return }
+        guard let port = route.port else {
+            audio.stop()
+            audioError = "This receiver does not support audio."
+            return
+        }
+        audio.start(host: route.host, port: port, onStreaming: { [weak self] in
+            self?.stats.isAudioStreaming = true
+        }, onFailure: { [weak self] failure in
+            self?.stats.isAudioStreaming = false
+            self?.audioError = failure == .capture
+                ? "Allow System Audio Recording in System Settings to play sound on \(route.peerName)."
+                : "The audio connection to \(route.peerName) closed."
+        })
     }
 
     private func refreshIdleState() {

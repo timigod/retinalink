@@ -129,6 +129,8 @@ public final class LinkDiscovery {
 @MainActor
 public final class LinkListener {
     public var onSession: ((TransportSession, UInt16?, [EndpointCandidate]) -> Void)?
+    public var onAudioSession: ((TransportSession) -> Void)?
+    public private(set) var audioPort: UInt16?
     public var onCursor: ((CursorPosition, String) -> Void)?
     public var onListening: ((UInt16, [EndpointCandidate]) -> Void)?
     public var onError: ((String) -> Void)?
@@ -140,6 +142,8 @@ public final class LinkListener {
     private let panelIsHiDPI: Bool
     private var listener: NWListener?
     private var cursorListener: NWListener?
+    private var audioListener: NWListener?
+    private var audioStarting = false
     private var cursorPort: UInt16?
     private var cursorClients: [NWEndpoint: NWConnection] = [:]
     private var monitor: NWPathMonitor?
@@ -161,6 +165,7 @@ public final class LinkListener {
         } catch where requestedPort != 0 {
             try startTCP(0)
         }
+        if onAudioSession != nil { startAudio() }
         let monitor = NWPathMonitor()
         self.monitor = monitor
         monitor.pathUpdateHandler = { [weak self] _ in
@@ -173,6 +178,10 @@ public final class LinkListener {
     public func stop() {
         listener?.cancel()
         listener = nil
+        audioListener?.cancel()
+        audioListener = nil
+        audioPort = nil
+        audioStarting = false
         cursorListener?.cancel()
         cursorListener = nil
         cursorClients.values.forEach { $0.cancel() }
@@ -185,6 +194,43 @@ public final class LinkListener {
         cursorPort = nil
         announced = false
         addresses = []
+    }
+
+    private func startAudio() {
+        guard let listener = try? NWListener(using: TransportSession.audioTCPParameters(), on: .any) else { return }
+        audioStarting = true
+        audioListener = listener
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            MainActor.assumeIsolated {
+                guard let self, let listener, self.audioListener === listener else { return }
+                switch state {
+                case .ready:
+                    self.audioPort = listener.port?.rawValue
+                case .failed:
+                    self.audioPort = nil
+                    self.audioListener = nil
+                    listener.cancel()
+                default: return
+                }
+                self.audioStarting = false
+                self.publish()
+            }
+        }
+        listener.newConnectionHandler = { [weak self, weak listener] connection in
+            MainActor.assumeIsolated {
+                guard let self, let listener, self.audioListener === listener, let onAudioSession = self.onAudioSession
+                else { connection.cancel(); return }
+                onAudioSession(TransportSession(connection: connection, audio: true))
+            }
+        }
+        listener.start(queue: .main)
+        // Briefly wait to include the audio port in the first hello. A slow
+        // or unavailable audio listener must never hold up video discovery.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self, weak listener] in
+            guard let self, let listener, self.audioListener === listener, self.audioStarting else { return }
+            self.audioStarting = false
+            self.publish()
+        }
     }
 
     private func startTCP(_ requestedPort: UInt16) throws {
@@ -296,7 +342,7 @@ public final class LinkListener {
     }
 
     private func publish(_ snapshot: Set<LocalIPv4> = LocalIPv4.snapshot()) {
-        guard announced, let listener, let port else { return }
+        guard announced, !audioStarting, let listener, let port else { return }
         let updated = Self.localAddresses(port: port, snapshot: snapshot)
         guard listener.service == nil || updated != addresses else { return }
         addresses = updated
@@ -322,6 +368,7 @@ public final class LinkListener {
     }
 
     deinit {
+        audioListener?.cancel()
         listener?.cancel()
         cursorListener?.cancel()
         monitor?.cancel()

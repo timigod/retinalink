@@ -24,6 +24,7 @@ public final class ReceiverCoordinator: ObservableObject {
     private var displayChanges: Task<Void, Never>?
     private var advertisedDisplay: ReceiverDisplay?
     private let renderer = DisplayRendererView()
+    private let audio = AudioPlaybackPipeline()
     private var listener: LinkListener?
     private var receiver: FrameReceiver?
     private weak var renderedSession: TransportSession?
@@ -75,9 +76,14 @@ public final class ReceiverCoordinator: ObservableObject {
             self.activeAddresses = addresses
             if self.renderedSession == nil { self.setListening() }
         }
-        listener.onSession = { [weak receiver] session, cursorPort, addresses in
-            receiver?.accept(session, cursorPort: cursorPort, addresses: addresses)
+        listener.onSession = { [weak receiver, weak listener] session, cursorPort, addresses in
+            receiver?.accept(session, cursorPort: cursorPort, addresses: addresses, audioPort: listener?.audioPort)
         }
+        listener.onAudioSession = { [weak receiver] session in receiver?.acceptAudio(session) }
+        let playbackFailed: @Sendable () -> Void = { [weak receiver] in receiver?.closeAudio() }
+        receiver.onAudioPacket = { [audio] packet in audio.receive(packet, onError: playbackFailed) }
+        receiver.onAudioControl = { [audio] control in audio.receive(control, onError: playbackFailed) }
+        receiver.onAudioDisconnect = { [audio] in audio.stop() }
         listener.onCursor = { [weak receiver] position, address in receiver?.receiveCursor(position, from: address) }
         listener.onError = { [weak self] error in self?.state = .error(error) }
         let presentation = LatestPresentation { [weak self, weak receiver] config, session, surface in
@@ -149,6 +155,7 @@ public final class ReceiverCoordinator: ObservableObject {
 
     private func stopListening() {
         dismissOverlay()
+        audio.shutdown()
         listener?.stop()
         listener = nil
         receiver = nil
