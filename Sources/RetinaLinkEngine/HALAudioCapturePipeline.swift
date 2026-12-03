@@ -9,27 +9,58 @@ struct AudioStreamUpdate: Equatable, Sendable {
     var forwarding = false
 }
 
+struct HALAudioTransport: Sendable {
+    let canCapture: @Sendable () -> Bool
+    let packet: @Sendable (AudioPacket) -> Void
+    let control: @Sendable (AudioControl) -> Void
+    let update: @Sendable (AudioStreamUpdate) -> Void
+}
+
+/// The lease and the audio socket have separate lifetimes.
+@MainActor
+protocol HALAudioStreaming: AnyObject {
+    func start(peerName: String, transport: HALAudioTransport)
+    func detachTransport()
+    func setSelected(_ selected: Bool)
+    func reevaluate()
+    func stop()
+}
+
 /// A worker owns the Core Audio lease, routing observers and PCM packetizer.
 /// It never creates an input or process tap.
 final class HALAudioCapturePipeline: @unchecked Sendable {
+    enum DrainAction: Equatable {
+        case discard, forward, finishTail
+    }
+
+    static func drainAction(paused: Bool, pauseChanged: Bool, transportChanged: Bool,
+                            running: Bool, wasRunning: Bool, pollDue: Bool) -> DrainAction? {
+        if pauseChanged || transportChanged { return .discard }
+        if wasRunning && !running && !paused { return .finishTail }
+        if running && pollDue { return paused ? .discard : .forward }
+        return nil
+    }
+
     private let worker = DispatchQueue(label: "RetinaLink.audio.driver", qos: .userInitiated)
     private var session: Session?
 
-    func start(peerName: String, canCapture: @escaping @Sendable () -> Bool,
-               onPacket: @escaping @Sendable (AudioPacket) -> Void,
-               onControl: @escaping @Sendable (AudioControl) -> Void,
-               onUpdate: @escaping @Sendable (AudioStreamUpdate) -> Void) {
+    func start(peerName: String, transport: HALAudioTransport) {
         worker.async { [self] in
-            finish()
-            guard canCapture() else { return }
-            guard let driver = HALAudioDriverClient() else {
-                onUpdate(AudioStreamUpdate(status: .unavailable("The RetinaLink audio device is unavailable.")))
+            guard transport.canCapture() else { return }
+            if let session, session.peerName == peerName {
+                session.attach(transport)
+                tick(session)
                 return
             }
-            let next = Session(driver: driver, name: "\(peerName) (RetinaLink)", canCapture: canCapture,
-                               packet: onPacket, control: onControl, update: onUpdate)
+
+            finish()
+            guard let driver = HALAudioDriverClient() else {
+                transport.update(AudioStreamUpdate(status: .unavailable("The RetinaLink audio device is unavailable.")))
+                return
+            }
+            let next = Session(driver: driver, peerName: peerName, transport: transport)
             guard next.activate() else {
-                onUpdate(AudioStreamUpdate(status: .unavailable("Couldn’t publish the RetinaLink audio device.")))
+                transport.update(AudioStreamUpdate(status: .unavailable("Couldn’t publish the RetinaLink audio device.")))
                 return
             }
             session = next
@@ -38,6 +69,10 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
                 self.tick(next)
             }
         }
+    }
+
+    func detachTransport() {
+        worker.sync { session?.detach() }
     }
 
     func reevaluate() {
@@ -59,10 +94,11 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
     func stop() { worker.sync { finish() } }
 
     private func tick(_ session: Session) {
-        guard session.canCapture() else { finish(); return }
-        if !session.tick(on: worker) {
-            finish()
+        if session.tick(on: worker) {
+            session.recoverySucceeded()
+        } else if !session.recoverLease() {
             session.report(AudioStreamUpdate(status: .unavailable("Lost the RetinaLink audio device.")))
+            finish()
         }
     }
 
@@ -77,12 +113,13 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
         private static let volumeKey = "retinalink.audioDriverVolume"
         private static let driverUID = HALAudioDriverClient.deviceUID
 
-        private let driver: HALAudioDriverClient
+        let peerName: String
+        private var driver: HALAudioDriverClient
         private let name: String
-        let canCapture: @Sendable () -> Bool
-        private let packet: @Sendable (AudioPacket) -> Void
-        private let control: @Sendable (AudioControl) -> Void
-        private let update: @Sendable (AudioStreamUpdate) -> Void
+        private var transport: HALAudioTransport?
+        private var transportNeedsRefresh = false
+        private var pendingSelection = false
+        private var attemptedRecovery = false
 
         private var routing: HALAudioRoutingState
         private var mic: AudioActivityMonitor?
@@ -111,15 +148,11 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
         private var remainingTimestamp: UInt64 = 0
         private var persistentVolume: Float?
 
-        init(driver: HALAudioDriverClient, name: String, canCapture: @escaping @Sendable () -> Bool,
-             packet: @escaping @Sendable (AudioPacket) -> Void, control: @escaping @Sendable (AudioControl) -> Void,
-             update: @escaping @Sendable (AudioStreamUpdate) -> Void) {
+        init(driver: HALAudioDriverClient, peerName: String, transport: HALAudioTransport) {
             self.driver = driver
-            self.name = name
-            self.canCapture = canCapture
-            self.packet = packet
-            self.control = control
-            self.update = update
+            self.peerName = peerName
+            self.name = "\(peerName) (RetinaLink)"
+            self.transport = transport
             defaultDevice = AudioOutputDevice.current
             builtIn = AudioOutputDevice.builtInSpeakers
             routing = HALAudioRoutingState(driverUID: Self.driverUID, initialDefault: defaultDevice?.uid)
@@ -129,7 +162,47 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
             persistentVolume = volume
         }
 
-        func activate() -> Bool { driver.configure(active: true, name: name, volume: volume, muted: false) }
+        func activate() -> Bool { driver.configure(active: true, name: name, volume: volume, muted: muted) }
+
+        func attach(_ transport: HALAudioTransport) {
+            resetTransportState()
+            self.transport = transport
+            transportNeedsRefresh = true
+            invalidateRouting()
+        }
+
+        func detach() {
+            transport = nil
+            transportNeedsRefresh = false
+            resetTransportState()
+        }
+
+        private func resetTransportState() {
+            remaining.removeAll(keepingCapacity: true)
+            idleSince = nil
+            lastControl = nil
+            lastUpdate = nil
+        }
+
+        func recoverLease() -> Bool {
+            guard !attemptedRecovery else { return false }
+            attemptedRecovery = true
+            guard let replacement = HALAudioDriverClient() else { return false }
+            driver = replacement
+            guard activate() else { return false }
+            deviceObservations.forEach { $0.remove() }
+            deviceObservations = []
+            device = nil
+            running = false
+            dropped = 0
+            if lastControl?.active == true { deactivatePlayback() }
+            resetTransportState()
+            transportNeedsRefresh = transport != nil
+            invalidateRouting()
+            return true
+        }
+
+        func recoverySucceeded() { attemptedRecovery = false }
 
         func start(on queue: DispatchQueue, wake: @escaping @Sendable () -> Void) {
             let changed: @Sendable () -> Void = { [weak self] in
@@ -155,26 +228,38 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
         func invalidateRouting() {
             nextRoutingCheck = 0
             nextHeartbeat = 0
+            nextDrain = 0
         }
 
         func setSelected(_ selected: Bool) {
-            defaultDevice = AudioOutputDevice.current
-            let current = defaultDevice?.uid
-            let builtIn = AudioOutputDevice.builtInSpeakers?.uid
-            if let uid = routing.select(selected, defaultOutput: current, builtIn: builtIn) {
-                _ = setDefault(uid, fallbackToBuiltIn: !selected)
-            }
+            pendingSelection = selected
+            applySelection(selected)
             invalidateRouting()
         }
 
+        private func applySelection(_ selected: Bool) {
+            defaultDevice = AudioOutputDevice.current
+            let current = defaultDevice?.uid
+            let builtIn = AudioOutputDevice.builtInSpeakers?.uid
+            if selected, AudioOutputDevice.find(uid: Self.driverUID) == nil { return }
+            pendingSelection = false
+            if let uid = routing.select(selected, defaultOutput: current, builtIn: builtIn) {
+                _ = setDefault(uid, fallbackToBuiltIn: !selected)
+                defaultDevice = AudioOutputDevice.current
+            }
+        }
+
         func tick(on queue: DispatchQueue) -> Bool {
+            if transport?.canCapture() == false { detach() }
             let now = DispatchTime.now().uptimeNanoseconds
+            let wasRunning = running
             if now >= nextRoutingCheck {
                 nextRoutingCheck = now + 100_000_000
                 refreshDevices(on: queue)
                 mic?.refresh()
                 activity = mic?.read()
                 if activity?.inputActive == true { lastMicName = AudioActivityMonitor.appName(for: activity?.inputPID) }
+                if pendingSelection, device != nil { applySelection(true) }
             }
             if now >= nextHeartbeat {
                 nextHeartbeat = now + 500_000_000
@@ -184,31 +269,34 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
             }
 
             let inputActive = activity?.inputActive == true || activity?.readable != true
-            let current = defaultDevice?.uid
-            let decision = routing.update(defaultOutput: current, builtIn: builtIn?.uid, driverRunning: running,
-                                          microphoneActive: inputActive, now: now)
-            if let uid = decision.switchTo, setDefault(uid) {
-                defaultDevice = AudioOutputDevice.current
+            let decision = routing.update(defaultOutput: defaultDevice?.uid, builtIn: builtIn?.uid,
+                                          driverRunning: running, microphoneActive: inputActive, now: now) {
+                AudioOutputDevice.find(uid: $0) != nil
             }
-            if paused != decision.paused {
-                remaining.removeAll(keepingCapacity: true)
-                // Drop PCM queued on the driver before this routing transition.
-                if running, driver.drainPCM() == nil { return false }
-                paused = decision.paused
-                if paused { deactivatePlayback() }
-            }
-
-            if running && now >= nextDrain {
+            if let uid = decision.switchTo, setDefault(uid) { defaultDevice = AudioOutputDevice.current }
+            let pauseChanged = paused != decision.paused
+            paused = decision.paused
+            let action = HALAudioCapturePipeline.drainAction(
+                paused: paused, pauseChanged: pauseChanged, transportChanged: transportNeedsRefresh,
+                running: running, wasRunning: wasRunning, pollDue: now >= nextDrain)
+            if let action {
+                if pauseChanged && paused { deactivatePlayback() }
+                if action == .discard { remaining.removeAll(keepingCapacity: true) }
                 nextDrain = now + 5_000_000
                 guard let read = driver.drainPCM() else { return false }
                 running = read.running
                 updateLevels(volume: read.volume, muted: read.muted)
-                if paused {
-                    remaining.removeAll(keepingCapacity: true)
-                } else if read.running && !read.pcm.isEmpty {
-                    publishControl(AudioControl(active: true, muted: muted, volume: volume))
-                    append(read)
+                if action != .discard, transport != nil {
+                    if !read.pcm.isEmpty {
+                        publishControl(AudioControl(active: true, muted: muted, volume: volume))
+                        append(read)
+                    }
+                    if action == .finishTail || !running { finishPartialPacket() }
                 }
+            }
+            if transportNeedsRefresh {
+                transportNeedsRefresh = false
+                if !paused, running { publishControl(AudioControl(active: true, muted: muted, volume: volume)) }
             }
 
             if !paused, lastControl?.active == true {
@@ -221,9 +309,9 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
                     if now >= idle + 250_000_000 { deactivatePlayback() }
                 }
             }
-            let selected = defaultDevice?.uid == Self.driverUID || running || (paused && decision.selected)
+            let selected = decision.selected
             let status: AudioRoutingStatus = paused ? .pausedForMicrophone(appName: lastMicName) :
-                selected ? .streaming : .readyToSelect(deviceName: name)
+                selected || running ? .streaming : .readyToSelect(deviceName: name)
             report(AudioStreamUpdate(status: status, deviceName: name, selected: selected,
                                      forwarding: !paused && running && lastControl?.active == true))
             return true
@@ -272,19 +360,30 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
             remaining.append(read.pcm)
             var offset = 0
             while offset + 1_920 <= remaining.count {
-                sequence &+= 1
-                packet(AudioPacket(sequence: sequence, timestampNs: remainingTimestamp, sampleRate: 48_000,
-                                   channels: 2, pcmBytes: remaining.subdata(in: offset..<(offset + 1_920))))
+                sendPacket(remaining.subdata(in: offset..<(offset + 1_920)))
                 remainingTimestamp += 10_000_000
                 offset += 1_920
             }
             if offset > 0 { remaining.removeSubrange(0..<offset) }
         }
 
+        private func finishPartialPacket() {
+            guard !remaining.isEmpty else { return }
+            remaining.append(Data(count: 1_920 - remaining.count))
+            sendPacket(remaining)
+            remaining.removeAll(keepingCapacity: true)
+        }
+
+        private func sendPacket(_ bytes: Data) {
+            sequence &+= 1
+            transport?.packet(AudioPacket(sequence: sequence, timestampNs: remainingTimestamp, sampleRate: 48_000,
+                                          channels: 2, pcmBytes: bytes))
+        }
+
         private func publishControl(_ message: AudioControl) {
-            guard message != lastControl else { return }
+            guard let transport, message != lastControl else { return }
             lastControl = message
-            control(message)
+            transport.control(message)
         }
 
         private func deactivatePlayback() {
@@ -296,7 +395,7 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
         func report(_ status: AudioStreamUpdate) {
             guard status != lastUpdate else { return }
             lastUpdate = status
-            update(status)
+            transport?.update(status)
         }
 
         func stop() {
@@ -315,3 +414,5 @@ final class HALAudioCapturePipeline: @unchecked Sendable {
         }
     }
 }
+
+extension HALAudioCapturePipeline: HALAudioStreaming {}
