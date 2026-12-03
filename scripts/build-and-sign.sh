@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Builds, packages and signs dist/RetinaLink.app (the sender, on the Mac whose screen you extend)
-# and dist/RetinaLink Receiver.app (on the Mac that shows the extended display).
+# Builds, packages and signs dist/RetinaLink.app (the sender, on the Mac whose screen you extend),
+# dist/RetinaLink Receiver.app (on the Mac that shows the extended display) and, when its source is
+# present, dist/RetinaLinkAudio.driver (the sender's "<Receiver> (RetinaLink)" speaker; install it
+# with scripts/install-audio-driver.sh).
 #
 # Usage: scripts/build-and-sign.sh [--adhoc] [--arch arm64|x86_64|universal] [--install-local] [--install-receiver]
 #   --adhoc             sign ad hoc even when SIGN_IDENTITY is set
@@ -9,11 +11,12 @@
 #   --install-receiver  copy dist/RetinaLink Receiver.app to /Applications
 # Environment:
 #   SIGN_IDENTITY     codesign identity, e.g. "Developer ID Application: Name (TEAMID)" (default: ad hoc)
-#   BUNDLE_ID_PREFIX  sender bundle ID; the receiver appends .receiver (default: dev.retinalink)
+#   BUNDLE_ID_PREFIX  sender bundle ID; the receiver appends .receiver and the speaker .audio
+#                     (default: dev.retinalink)
 #   VERSION, BUILD_NUMBER
 set -euo pipefail
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; }
 
 ADHOC=0
 INSTALL_LOCAL=0
@@ -79,6 +82,27 @@ for product in "${PRODUCTS[@]}"; do
   fi
   lipo -info "$BIN/$product"
 done
+
+DRIVER_SRC="$ROOT/Sources/RetinaLinkAudioDriver/RetinaLinkAudioDriver.c"
+BUILD_DRIVER=0
+[[ -f "$DRIVER_SRC" ]] && BUILD_DRIVER=1
+if (( BUILD_DRIVER )); then
+  driver_slices=()
+  for arch in "${ARCHS[@]}"; do
+    echo "==> Building RetinaLinkAudio.driver ($arch)"
+    clang -arch "$arch" -mmacosx-version-min=15.0 -std=c11 -O2 -Wall -Wextra -Werror -bundle \
+      -I "$ROOT/Sources/RetinaLinkAudioDriver/include" \
+      -framework CoreAudio -framework CoreFoundation \
+      "$DRIVER_SRC" -o "$BIN/RetinaLinkAudio.$arch"
+    driver_slices+=("$BIN/RetinaLinkAudio.$arch")
+  done
+  if (( ${#driver_slices[@]} > 1 )); then
+    lipo -create "${driver_slices[@]}" -output "$BIN/RetinaLinkAudio"
+  else
+    cp "${driver_slices[0]}" "$BIN/RetinaLinkAudio"
+  fi
+  lipo -info "$BIN/RetinaLinkAudio"
+fi
 
 echo "==> Drawing app icons"
 cat > "$WORK/make-icons.swift" <<'SWIFT'
@@ -280,6 +304,49 @@ assemble "RetinaLink" "RetinaLinkApp" "$BUNDLE_ID_PREFIX" "$WORK/Sender.icns" \
 assemble "RetinaLink Receiver" "RetinaLinkReceiverApp" "$BUNDLE_ID_PREFIX.receiver" "$WORK/Receiver.icns" \
 '  <key>NSLocalNetworkUsageDescription</key><string>RetinaLink Receiver advertises this Mac on your local network so another Mac can extend its display here.</string>'
 
+# A Core Audio HAL plug-in: coreaudiod loads it from /Library/Audio/Plug-Ins/HAL through the
+# CFPlugIn factory below (type UUID 443ABAB8-… is kAudioServerPlugInTypeUUID).
+assemble_driver() {
+  local driver="$DIST/RetinaLinkAudio.driver"
+  rm -rf "$driver"
+  mkdir -p "$driver/Contents/MacOS"
+  cp "$BIN/RetinaLinkAudio" "$driver/Contents/MacOS/RetinaLinkAudio"
+  printf 'BNDL????' > "$driver/Contents/PkgInfo"
+  cat > "$driver/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>RetinaLinkAudio</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID_PREFIX.audio</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>RetinaLinkAudio</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
+  <key>CFBundleSupportedPlatforms</key>
+  <array>
+    <string>MacOSX</string>
+  </array>
+  <key>CFPlugInFactories</key>
+  <dict>
+    <key>7E9A4B2C-3F61-4D8E-9A1B-5C8D2E4F6A01</key><string>RetinaLinkAudioPlugInFactory</string>
+  </dict>
+  <key>CFPlugInTypes</key>
+  <dict>
+    <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+    <array>
+      <string>7E9A4B2C-3F61-4D8E-9A1B-5C8D2E4F6A01</string>
+    </array>
+  </dict>
+</dict>
+</plist>
+PLIST
+  plutil -lint "$driver/Contents/Info.plist" >/dev/null
+}
+(( BUILD_DRIVER )) && assemble_driver
+
 sign() {
   local app="$1"
   if (( ADHOC )); then
@@ -293,6 +360,7 @@ sign() {
 echo "==> Signing$( (( ADHOC )) && echo " (ad hoc)" || echo " with $SIGN_IDENTITY")"
 sign "$DIST/RetinaLink.app"
 sign "$DIST/RetinaLink Receiver.app"
+(( BUILD_DRIVER )) && sign "$DIST/RetinaLinkAudio.driver"
 
 # install_app <bundle name> <executable>
 install_app() {
@@ -315,3 +383,6 @@ fi
 echo "==> Done"
 echo "  $DIST/RetinaLink.app"
 echo "  $DIST/RetinaLink Receiver.app"
+if (( BUILD_DRIVER )); then
+  echo "  $DIST/RetinaLinkAudio.driver  (install with scripts/install-audio-driver.sh)"
+fi
