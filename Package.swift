@@ -17,11 +17,14 @@ let package = Package(
             cSettings: [.unsafeFlags(["-fobjc-arc"])],
             linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]
         ),
+        .target(name: "RetinaLinkAudioDriver", linkerSettings: [
+            .linkedFramework("CoreAudio"), .linkedFramework("CoreFoundation"),
+        ]),
         .target(name: "RetinaLinkCore"),
-        .target(name: "RetinaLinkEngine", dependencies: ["CVirtualDisplay", "RetinaLinkCore"]),
+        .target(name: "RetinaLinkEngine", dependencies: ["CVirtualDisplay", "RetinaLinkCore", "RetinaLinkAudioDriver"]),
         .executableTarget(name: "RetinaLinkBench", dependencies: ["RetinaLinkCore", "RetinaLinkEngine"]),
         .executableTarget(name: "RetinaLinkApp", dependencies: ["RetinaLinkEngine"]),
         .executableTarget(name: "RetinaLinkReceiverApp", dependencies: ["RetinaLinkEngine"]),
-        .testTarget(name: "RetinaLinkCoreTests", dependencies: ["RetinaLinkCore", "RetinaLinkEngine"]),
+        .testTarget(name: "RetinaLinkCoreTests", dependencies: ["RetinaLinkCore", "RetinaLinkEngine", "RetinaLinkAudioDriver"]),
     ]
 )

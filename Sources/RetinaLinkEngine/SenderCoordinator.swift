@@ -12,10 +12,16 @@ public enum SenderConnectionState: Equatable, Sendable {
     case error(String)
 }
 
+public enum AudioRoutingMode: Equatable, Sendable {
+    case outputDevice
+    case automaticTap
+}
+
 public enum AudioRoutingStatus: Equatable, Sendable {
     case off
     case connecting
     case streaming
+    case readyToSelect(deviceName: String)
     case pausedForMicrophone(appName: String?)
     case pausedForOutputDevice(deviceName: String)
     case permissionRequired
@@ -66,11 +72,14 @@ public final class SenderCoordinator: ObservableObject {
     @Published public var sendAudio: Bool = UserDefaults.standard.object(forKey: "retinalink.sendAudio") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(sendAudio, forKey: "retinalink.sendAudio")
-            if sendAudio != oldValue { refreshAudio() }
+            if sendAudio != oldValue && audioRoutingMode == .automaticTap { refreshAudio() }
         }
     }
     @Published public private(set) var audioError: String? = nil
     @Published public private(set) var audioStatus: AudioRoutingStatus = .off
+    @Published public private(set) var audioRoutingMode: AudioRoutingMode = .automaticTap
+    @Published public private(set) var audioDeviceName: String? = nil
+    @Published public private(set) var isRetinaLinkAudioSelected: Bool = false
 
     private struct AudioRoute {
         let host: String
@@ -80,6 +89,7 @@ public final class SenderCoordinator: ObservableObject {
     }
 
     private let audio = SenderAudioStream()
+    private var audioPlugInObservation: AudioPropertyObservation?
     private var activeAudioRoute: AudioRoute?
 
     private let discovery = LinkDiscovery()
@@ -107,6 +117,13 @@ public final class SenderCoordinator: ObservableObject {
     public func start() {
         guard !running else { return }
         running = true
+        audioPlugInObservation = AudioPropertyObservation(id: AudioOutputDevice.system,
+            property: AudioOutputDevice.plugInListProperty, queue: .main) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.running else { return }
+                self.refreshAudioRoutingMode()
+            }
+        }
         refreshPermissionStatus()
         display.onSleep = { [weak self] in
             guard let self else { return }
@@ -189,7 +206,8 @@ public final class SenderCoordinator: ObservableObject {
 
     public func refreshPermissionStatus() {
         hasScreenRecordingPermission = ScreenCapturePipeline.hasScreenRecordingPermission()
-        if audioStatus == .permissionRequired, sendAudio, activeAudioRoute != nil {
+        refreshAudioRoutingMode()
+        if audioRoutingMode == .automaticTap, audioStatus == .permissionRequired, sendAudio, activeAudioRoute != nil {
             audio.reevaluate(retryPermission: true)
         }
         if !hasScreenRecordingPermission || selectedPeer == nil { refreshIdleState() }
@@ -209,8 +227,15 @@ public final class SenderCoordinator: ObservableObject {
         }
     }
 
+    public func setRetinaLinkAudioSelected(_ selected: Bool) {
+        guard audioRoutingMode == .outputDevice, activeAudioRoute != nil else { return }
+        audio.setSelected(selected)
+    }
+
     public func shutdown() {
         running = false
+        audioPlugInObservation?.remove()
+        audioPlugInObservation = nil
         wakeNotifications?.cancel()
         wakeNotifications = nil
         sleeping = false
@@ -474,34 +499,45 @@ public final class SenderCoordinator: ObservableObject {
         measurementStart = DispatchTime.now().uptimeNanoseconds
     }
 
+    private func refreshAudioRoutingMode() {
+        let mode: AudioRoutingMode = HALAudioDriverClient.isInstalled ? .outputDevice : .automaticTap
+        guard audioRoutingMode != mode else { return }
+        audioRoutingMode = mode
+        if activeAudioRoute != nil { refreshAudio() }
+    }
+
     private func refreshAudio() {
-        guard sendAudio, let route = activeAudioRoute else {
+        guard audioRoutingMode == .outputDevice || sendAudio, let route = activeAudioRoute else {
             audio.stop()
-            updateAudioStatus(.off)
+            updateAudio(AudioStreamUpdate(status: .off))
             return
         }
         guard let port = route.port else {
             audio.stop()
-            updateAudioStatus(.unavailable("This receiver does not support audio."))
+            updateAudio(AudioStreamUpdate(status: .unavailable("This receiver does not support audio.")))
             return
         }
-        audio.start(host: route.host, port: port, controlVersion: route.controlVersion, peerName: route.peerName) {
-            [weak self] status in
-            self?.updateAudioStatus(status)
+        audio.start(host: route.host, port: port, controlVersion: route.controlVersion, peerName: route.peerName,
+                    mode: audioRoutingMode) { [weak self] change in
+            self?.updateAudio(change)
         }
     }
 
-    private func updateAudioStatus(_ status: AudioRoutingStatus) {
-        audioStatus = status
-        stats.isAudioStreaming = status == .streaming
-        switch status {
+    private func updateAudio(_ update: AudioStreamUpdate) {
+        if audioStatus != update.status { audioStatus = update.status }
+        if audioDeviceName != update.deviceName { audioDeviceName = update.deviceName }
+        if isRetinaLinkAudioSelected != update.selected { isRetinaLinkAudioSelected = update.selected }
+        if stats.isAudioStreaming != update.forwarding { stats.isAudioStreaming = update.forwarding }
+        let error: String?
+        switch update.status {
         case .permissionRequired:
-            audioError = "Allow System Audio Recording in System Settings to play sound on \(activeAudioRoute?.peerName ?? "the receiver")."
+            error = "Allow System Audio Recording in System Settings to play sound on \(activeAudioRoute?.peerName ?? "the receiver")."
         case .unavailable(let reason):
-            audioError = reason
+            error = reason
         default:
-            audioError = nil
+            error = nil
         }
+        if audioError != error { audioError = error }
     }
 
     private func refreshIdleState() {
@@ -528,6 +564,7 @@ public final class SenderCoordinator: ObservableObject {
     }
 
     deinit {
+        audioPlugInObservation?.remove()
         wakeNotifications?.cancel()
         routeTask?.cancel()
         graceTask?.cancel()
