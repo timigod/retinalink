@@ -44,6 +44,8 @@ public final class DisplayRendererView: NSView {
         overlay == nil && scanout?.logicalSize != nil && scanout?.waitingForAppKit == true
     }
     private var assertion = IOPMAssertionID(kIOPMNullAssertionID)
+    private var userActivityAssertion = IOPMAssertionID(kIOPMNullAssertionID)
+    private var screensaverStops: ScreensaverController.StopObservation?
     private var cursorHidden = false
     private var escapeTimes: [TimeInterval] = []
     private var cursorImage: (payload: CursorImage, image: CGImage)?
@@ -253,6 +255,7 @@ public final class DisplayRendererView: NSView {
 
     public func dismiss() {
         cancelDeferredPresentation()
+        screensaverStops = nil
         overlay?.orderOut(nil)
         overlay?.contentView = nil
         overlay?.close()
@@ -273,6 +276,34 @@ public final class DisplayRendererView: NSView {
         if assertion != IOPMAssertionID(kIOPMNullAssertionID) {
             IOPMAssertionRelease(assertion)
             assertion = IOPMAssertionID(kIOPMNullAssertionID)
+        }
+        if userActivityAssertion != IOPMAssertionID(kIOPMNullAssertionID) {
+            IOPMAssertionRelease(userActivityAssertion)
+            userActivityAssertion = IOPMAssertionID(kIOPMNullAssertionID)
+        }
+    }
+
+    deinit {
+        if userActivityAssertion != IOPMAssertionID(kIOPMNullAssertionID) {
+            IOPMAssertionRelease(userActivityAssertion)
+        }
+    }
+
+    private func restoreOverlayFocus(refreshCursor: Bool = false) {
+        guard let overlay else { return }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        guard session?["CGSSessionScreenIsLocked"] as? Bool != true else { return }
+        NSApplication.shared.activate()
+        overlay.orderFrontRegardless()
+        overlay.makeKeyAndOrderFront(nil)
+        overlay.makeFirstResponder(self)
+        if refreshCursor && cursorHidden {
+            NSCursor.unhide()
+            cursorHidden = false
+        }
+        if !cursorHidden {
+            NSCursor.hide()
+            cursorHidden = true
         }
     }
 
@@ -300,7 +331,6 @@ public final class DisplayRendererView: NSView {
                 scale = CGFloat(mode.pixelWidth) / CGFloat(mode.width)
             }
         }
-        let app = NSApplication.shared
         let window = OverlayWindow(contentRect: frame, styleMask: .borderless, backing: .buffered,
                                    defer: false, screen: screen)
         window.setFrame(frame, display: true)
@@ -314,19 +344,19 @@ public final class DisplayRendererView: NSView {
         layer?.contentsScale = scale
         imageLayer.contentsScale = scale
         cursorLayer.contentsScale = scale
-        app.activate()
-        window.makeKeyAndOrderFront(nil)
-        window.makeFirstResponder(self)
-        var userActivity = IOPMAssertionID(kIOPMNullAssertionID)
-        if IOPMAssertionDeclareUserActivity("RetinaLink connected" as CFString, kIOPMUserActiveLocal, &userActivity)
-            == kIOReturnSuccess {
-            IOPMAssertionRelease(userActivity)
+        screensaverStops = ScreensaverController.StopObservation { [weak self, weak window] in
+            Task { @MainActor in
+                guard let self, let window, self.overlay === window else { return }
+                self.restoreOverlayFocus(refreshCursor: true)
+            }
         }
+        _ = IOPMAssertionDeclareUserActivity("RetinaLink connected" as CFString, kIOPMUserActiveLocal,
+                                            &userActivityAssertion)
         _ = IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
                                        IOPMAssertionLevel(kIOPMAssertionLevelOn), "RetinaLink streaming" as CFString,
                                        &assertion)
-        NSCursor.hide()
-        cursorHidden = true
+        ScreensaverController.interruptIfRunning()
+        restoreOverlayFocus()
         return true
     }
 

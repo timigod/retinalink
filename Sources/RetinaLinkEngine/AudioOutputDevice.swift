@@ -14,6 +14,43 @@ package struct AudioOutputDevice: Equatable {
         return Self(id: id)
     }
 
+    static let devicesListProperty = address(kAudioHardwarePropertyDevices)
+    static let plugInListProperty = address(kAudioHardwarePropertyPlugInList)
+
+    static func allOutputDevices() -> [Self] {
+        (AudioActivityMonitor.objectIDs(devicesListProperty) ?? [])
+            .map { Self(id: $0) }
+            .filter(\.hasOutputStreams)
+    }
+
+    static func find(uid: String) -> Self? {
+        if let device = allOutputDevices().first(where: { $0.uid == uid }) { return device }
+        let qualifier = uid as CFString
+        var property = address(kAudioHardwarePropertyTranslateUIDToDevice)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var id = AudioDeviceID(kAudioObjectUnknown)
+        let result = withUnsafeBytes(of: qualifier) {
+            AudioObjectGetPropertyData(system, &property, UInt32($0.count), $0.baseAddress, &size, &id)
+        }
+        guard result == noErr, id != kAudioObjectUnknown else { return nil }
+        let device = Self(id: id)
+        return device.hasOutputStreams ? device : nil
+    }
+
+    static var builtInSpeakers: Self? { allOutputDevices().first(where: \.isBuiltInSpeakers) }
+
+    static func setDefault(_ device: Self) -> Bool { write(system, defaultProperty, device.id) }
+
+    var isRunningSomewhere: Bool {
+        (Self.read(id, Self.address(kAudioDevicePropertyDeviceIsRunningSomewhere), UInt32(0)) ?? 0) != 0
+    }
+
+    private var hasOutputStreams: Bool {
+        var streams = Self.output(kAudioDevicePropertyStreams)
+        var bytes: UInt32 = 0
+        return AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes) == noErr && bytes > 0
+    }
+
     private static let virtualVolume = kAudioHardwareServiceDeviceProperty_VirtualMainVolume
     private static var volumeProperties: [AudioObjectPropertyAddress] {
         [output(kAudioDevicePropertyVolumeScalar), output(virtualVolume),
@@ -34,10 +71,7 @@ package struct AudioOutputDevice: Equatable {
         func jackConnected(_ element: UInt32) -> Bool {
             (Self.read(id, Self.output(kAudioDevicePropertyJackIsConnected, element), UInt32(0)) ?? 0) != 0
         }
-        var streams = Self.output(kAudioDevicePropertyStreams)
-        var bytes: UInt32 = 0
-        guard transportType == kAudioDeviceTransportTypeBuiltIn,
-              AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes) == noErr, bytes > 0 else { return false }
+        guard transportType == kAudioDeviceTransportTypeBuiltIn, hasOutputStreams else { return false }
         return AudioGuardState.isBuiltInSpeakers(
             builtIn: true,
             uid: uid ?? "", jackConnected: (0...2).contains(where: jackConnected),
@@ -163,8 +197,8 @@ package struct AudioOutputDevice: Equatable {
     }
 }
 
-// Each registration retains the exact queue, property, and block for removal.
-struct AudioPropertyObservation {
+// Immutable registration. Its block only calls the supplied Sendable callback.
+struct AudioPropertyObservation: @unchecked Sendable {
     private let id: AudioObjectID
     private let property: AudioObjectPropertyAddress
     private let queue: DispatchQueue
