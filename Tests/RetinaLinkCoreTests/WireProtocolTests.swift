@@ -21,6 +21,9 @@ final class WireProtocolTests: XCTestCase {
             .losslessFrame(.init(frameID: 4, captureTimeNs: 42, baseFrameID: 3, width: 4480, height: 2520,
                                  present: true, resetsStaging: false, patches: [.init(x: 16, y: 32, width: 64, height: 20,
                                                                  compressedBytes: Data([1, 2, 3]))])),
+            .audioPacket(.init(sequence: 1, timestampNs: 2, sampleRate: 48_000, channels: 2,
+                               pcmBytes: Data([0x34, 0x12, 0x78, 0x56]))),
+            .audioControl(.init(active: true, muted: false, volume: 0.5)),
         ]
     }
 
@@ -88,7 +91,7 @@ final class WireProtocolTests: XCTestCase {
     }
 
     func testLosslessFrameRejectsMalformedFields() throws {
-        let payload = try XCTUnwrap(messages.last).frame().payload
+        let payload = try XCTUnwrap(messages.first { if case .losslessFrame = $0 { return true }; return false }).frame().payload
         for (offset, value): (Int, UInt8) in [(24, 0), (28, 4), (28, 2), (29, 0), (29, 65), (30, 255), (38, 255), (39, 255)] {
             var corrupt = payload
             corrupt[offset] = value
@@ -131,6 +134,51 @@ final class WireProtocolTests: XCTestCase {
                                     losslessVersion: LosslessFrame.protocolVersion, supportedProfiles: HEVCProfile.allCases,
                                     physicalWidthMm: 522, physicalHeightMm: 294, panelIsHiDPI: true)
         XCTAssertEqual(try WireMessage(frame: WireMessage.receiverHello(updated).frame()), .receiverHello(updated))
+    }
+
+    func testAudioPacketHeaderAndStrictValidation() throws {
+        let packet = AudioPacket(sequence: 1, timestampNs: 2, sampleRate: 48_000, channels: 2,
+                                 pcmBytes: Data([0x34, 0x12, 0x78, 0x56]))
+        let payload = try packet.encoded()
+        XCTAssertEqual(Array(payload), [0,0,0,0,0,0,0,1, 0,0,0,0,0,0,0,2, 0,0,0xbb,0x80,
+                                        2,0,0,0, 0x34,0x12,0x78,0x56])
+        XCTAssertEqual(try AudioPacket(decoding: payload), packet)
+        for (index, value): (Int, UInt8) in [(16, 1), (20, 0), (20, 3), (21, 1), (22, 1), (23, 1)] {
+            var invalid = payload
+            invalid[index] = value
+            XCTAssertThrowsError(try AudioPacket(decoding: invalid))
+        }
+        XCTAssertThrowsError(try AudioPacket(decoding: payload.dropLast()))
+        XCTAssertThrowsError(try AudioPacket(decoding: payload.prefix(24)))
+        XCTAssertThrowsError(try AudioPacket(decoding: payload + Data(count: 65_536)))
+        for rate: UInt32 in [8_000, 192_000] {
+            let mono = AudioPacket(sequence: 0, timestampNs: 0, sampleRate: rate, channels: 1,
+                                   pcmBytes: Data(count: 65_536))
+            XCTAssertEqual(try AudioPacket(decoding: mono.encoded()), mono)
+        }
+    }
+
+    func testAudioControlEncodingClampingAndMalformedFields() throws {
+        let control = AudioControl(active: true, muted: true, volume: 0.5)
+        XCTAssertEqual(Array(control.encoded()), [3,0,0,0,0x3f,0,0,0])
+        XCTAssertEqual(try AudioControl(decoding: control.encoded()), control)
+        XCTAssertEqual(AudioControl(active: true, muted: false, volume: -1).volume, 0)
+        XCTAssertEqual(AudioControl(active: true, muted: false, volume: 2).volume, 1)
+        for value: [UInt8] in [[4,0,0,0,0,0,0,0], [1,1,0,0,0,0,0,0], [1,0,0,1,0,0,0,0],
+                               [1,0,0,0,0x7f,0x80,0,0], [1,0,0,0,0x7f,0xc0,0,0],
+                               [1,0,0,0,0xbf,0x80,0,0], [1,0,0,0,0x40,0,0,0], [0], [0,0,0,0,0,0,0,0,0]] {
+            XCTAssertThrowsError(try AudioControl(decoding: Data(value)))
+        }
+    }
+
+    func testAudioHelloRoundTripAndLegacyDefaults() throws {
+        let hello = ReceiverHello(name: "Display", panelPixelWidth: 4480, panelPixelHeight: 2520,
+                                  cursorPort: nil, supportsAudio: true, audioPort: 60001)
+        XCTAssertEqual(try WireMessage(frame: WireMessage.receiverHello(hello).frame()), .receiverHello(hello))
+        let legacy = Data(#"{"name":"Display","panelPixelWidth":4480,"panelPixelHeight":2520}"#.utf8)
+        let decoded = try JSONDecoder().decode(ReceiverHello.self, from: legacy)
+        XCTAssertNil(decoded.supportsAudio)
+        XCTAssertNil(decoded.audioPort)
     }
 
     func testUDPExact24BytesAndVisibilitySignBit() throws {

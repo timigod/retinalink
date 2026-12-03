@@ -443,6 +443,7 @@ public final class FrameSender: @unchecked Sendable {
         if let retiring {
             onPendingLinkLost?()
             active = retiring
+            retiring.confirmed = false
             _activeKind = retiring.kind
             self.retiring = nil
             resetInFlight()

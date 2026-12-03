@@ -11,6 +11,7 @@ enum Bench {
             let args = try Arguments(Array(CommandLine.arguments.dropFirst()))
             switch args.command {
             case "codec-probe": CodecProof.run()
+            case "audio-loopback": try await AudioLoopbackProof.run()
             case "lossless-fixture": try LosslessProof.fixture(args)
             case "lossless-sender": try await LosslessProof.send(args)
             case "lossless-receiver": try await LosslessProof.receive(args)
@@ -73,7 +74,7 @@ struct Arguments {
 
     static let usage = RetinaLinkError.operation("""
         Usage:
-          retinalink-bench displays | codec-probe | verify-virtual-display
+          retinalink-bench displays | codec-probe | verify-virtual-display | audio-loopback
           retinalink-bench lossless-fixture --output <hash-file>
           retinalink-bench lossless-receiver --headless --port <port> --output <hash-file>
           retinalink-bench lossless-sender --host <ip> --port <port>
