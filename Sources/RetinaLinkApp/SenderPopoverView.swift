@@ -14,6 +14,8 @@ struct SenderPopoverView: View {
             if let ladder = sizeLadder {
                 displaySize(presets: ladder.presets, selected: ladder.selected, live: ladder.live)
             }
+            if targetPeer != nil || isActive { soundRow }
+            if let audioError = coordinator.audioError { audioErrorBanner(audioError) }
             footer
         }
         .padding(14)
@@ -106,6 +108,41 @@ struct SenderPopoverView: View {
         .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    /// Audio failures never stop the video stream, so this stays small and below the controls.
+    private func audioErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+            Text(message).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button("Open Settings") { coordinator.openAudioCaptureSettings() }
+                .controlSize(.mini)
+        }
+        .font(.caption)
+        .padding(8)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: Sound
+
+    private var soundRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: coordinator.sendAudio ? "speaker.wave.2.fill" : "speaker.slash")
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            Text("Sound on \(displayName)")
+                .font(.subheadline)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Toggle("Sound on \(displayName)", isOn: $coordinator.sendAudio)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+        }
+        .help("Routes audio to \(displayName) while streaming and mutes this Mac's speakers. "
+            + "Your keyboard volume keys control \(displayName).")
+    }
+
     // MARK: Display Size
 
     private func displaySize(presets: [HiDPIPreset], selected: Int, live: Bool) -> some View {
@@ -166,7 +203,7 @@ struct SenderPopoverView: View {
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
             }
             Divider()
             HStack(spacing: 12) {
@@ -257,11 +294,12 @@ struct SenderPopoverView: View {
         guard case .connected = coordinator.state else { return nil }
         let stats = coordinator.stats
         let rtt = "\(Int(stats.rttMs.rounded())) ms"
+        let audio = stats.isAudioStreaming ? "Audio · " : ""
         if stats.isLosslessSettled {
-            return "\(stats.pixelWidth)×\(stats.pixelHeight) · Lossless · \(rtt)"
+            return "\(stats.pixelWidth)×\(stats.pixelHeight) · Lossless · \(audio)\(rtt)"
         }
         return "\(stats.pixelWidth)×\(stats.pixelHeight) · \(stats.codecLabel) · "
-            + "\(Int(stats.fps.rounded())) fps · \(rtt)"
+            + "\(Int(stats.fps.rounded())) fps · \(audio)\(rtt)"
     }
 
     private func retry() {
