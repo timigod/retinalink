@@ -14,8 +14,7 @@ struct SenderPopoverView: View {
             if let ladder = sizeLadder {
                 displaySize(presets: ladder.presets, selected: ladder.selected, live: ladder.live)
             }
-            if targetPeer != nil || isActive { soundRow }
-            if let audioError = coordinator.audioError { audioErrorBanner(audioError) }
+            if targetPeer != nil || isActive { soundSection }
             footer
         }
         .padding(14)
@@ -109,13 +108,16 @@ struct SenderPopoverView: View {
     }
 
     /// Audio failures never stop the video stream, so this stays small and below the controls.
-    private func audioErrorBanner(_ message: String) -> some View {
+    /// Only a missing System Audio Recording grant can be fixed in Settings, so only it gets the button.
+    private func audioWarning(_ message: String, canOpenSettings: Bool) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
-            Text(message).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            Text(message).lineLimit(3).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
-            Button("Open Settings") { coordinator.openAudioCaptureSettings() }
-                .controlSize(.mini)
+            if canOpenSettings {
+                Button("Open Settings") { coordinator.openAudioCaptureSettings() }
+                    .controlSize(.mini)
+            }
         }
         .font(.caption)
         .padding(8)
@@ -124,9 +126,37 @@ struct SenderPopoverView: View {
 
     // MARK: Sound
 
+    private var soundSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 2) {
+                soundRow
+                if let soundCaption {
+                    Text(soundCaption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 24)
+                }
+            }
+            switch coordinator.audioStatus {
+            case .permissionRequired:
+                audioWarning(
+                    coordinator.audioError
+                        ?? "Allow System Audio Recording in System Settings to play sound on \(displayName).",
+                    canOpenSettings: true
+                )
+            case .unavailable(let message):
+                audioWarning(message, canOpenSettings: false)
+            case .off, .connecting, .streaming, .pausedForMicrophone, .pausedForOutputDevice:
+                EmptyView()
+            }
+        }
+    }
+
     private var soundRow: some View {
         HStack(spacing: 8) {
-            Image(systemName: coordinator.sendAudio ? "speaker.wave.2.fill" : "speaker.slash")
+            Image(systemName: soundSymbol)
                 .foregroundStyle(.secondary)
                 .frame(width: 16)
             Text("Sound on \(displayName)")
@@ -139,8 +169,34 @@ struct SenderPopoverView: View {
                 .controlSize(.mini)
                 .labelsHidden()
         }
-        .help("Routes audio to \(displayName) while streaming and mutes this Mac's speakers. "
+        .help("Plays this Mac's speaker sound on \(displayName) while streaming. "
+            + "Calls, anything using the microphone, and AirPods or headphones stay on this Mac. "
             + "Your keyboard volume keys control \(displayName).")
+    }
+
+    private var soundSymbol: String {
+        switch coordinator.audioStatus {
+        case .streaming, .connecting: "speaker.wave.2.fill"
+        case .pausedForMicrophone: "mic.fill"
+        case .pausedForOutputDevice: "headphones"
+        case .off, .permissionRequired, .unavailable: coordinator.sendAudio ? "speaker.wave.2" : "speaker.slash"
+        }
+    }
+
+    /// One quiet line saying where sound is playing right now; problems use `audioWarning` instead.
+    private var soundCaption: String? {
+        switch coordinator.audioStatus {
+        case .connecting:
+            "Connecting sound…"
+        case .streaming:
+            "Playing on \(displayName)"
+        case .pausedForMicrophone(let appName):
+            "Sound stays on this Mac while \(appName ?? "an app") uses the microphone, so calls don't echo."
+        case .pausedForOutputDevice(let deviceName):
+            "Sound stays on \(deviceName) while it's selected."
+        case .off, .permissionRequired, .unavailable:
+            nil
+        }
     }
 
     // MARK: Display Size

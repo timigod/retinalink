@@ -7,7 +7,7 @@ Native macOS display bridge that turns any Mac into a pixel-perfect extended dis
 - **Sender**: any Mac on macOS 15+ (Apple Silicon or Intel) that can create a `CGVirtualDisplay` and encode HEVC in hardware.
 - **Receiver**: any Mac on macOS 15+ with any panel: Retina 4K / 4.5K / 5K / 6K, a HiDPI external monitor, or a standard 1× monitor. Multi-display receivers choose which screen shows the stream.
 - **Codec**: sender and receiver negotiate the best of four hardware HEVC profiles both support (see §3.6). Apple Silicon typically lands on HEVC Main 4:4:4 10-bit; older Intel Macs fall back to a 4:2:0 profile, and the lossless settle restores exact pixels either way.
-- **Signing**: `scripts/build-and-sign.sh` signs ad hoc by default. Set `SIGN_IDENTITY` to a Developer ID identity so the sender's Screen Recording grant survives rebuilds.
+- **Signing**: `scripts/build-and-sign.sh` signs ad hoc by default. Set `SIGN_IDENTITY` to a Developer ID identity so the sender's Screen Recording and System Audio Recording grants survive rebuilds.
 - **Bundle IDs** (from `BUNDLE_ID_PREFIX`, default `dev.retinalink`):
   - Sender: `$BUNDLE_ID_PREFIX` (`RetinaLink.app`)
   - Receiver: `$BUNDLE_ID_PREFIX.receiver` (`RetinaLink Receiver.app`), also the receiver LaunchAgent label
@@ -46,12 +46,16 @@ CGVirtualDisplay (hiDPI=1, dynamic logical size, stable vendor/product/serial)
   -> DisplayScanout switches the chosen ReceiverDisplay to its native raster at 1x or 2x
   -> Fullscreen borderless receiver window (direct Display P3 IOSurface on CALayer, AV sample-buffer / Metal alternatives)
   + Parallel 120Hz UDP cursor channel (NSEvent.mouseLocation + NSCursor.currentSystem hash cache -> CALayer cursor overlay)
-  + Parallel 48 kHz stereo PCM audio path (when ReceiverHello.supportsAudio and SenderCoordinator.sendAudio):
-      Core Audio process tap on system output (CATapMutedWhenTapped: local speakers muted at the HAL, no echo)
-      + hardware volume/mute observer on the sender's default output device
-      -> 0x0B audioPacket (Int16 LE interleaved) + 0x0C audioControl (active / muted / volume)
+  + Parallel uncompressed 48 kHz 16-bit stereo PCM audio path (when ReceiverHello.supportsAudio and SenderCoordinator.sendAudio):
+      Route gate: built-in speakers are the default output (jack/data-source check rules out wired headphones)
+        AND no process has kAudioProcessPropertyIsRunningInput (mic in use) -> otherwise yield, sound stays local
+      -> Core Audio tap scoped to the built-in speaker device/stream (CATapDescription, CATapMutedWhenTapped on that stream only)
+      -> sender IOProc writes into a lock-free SPSC ring buffer (no locks or allocation on the HAL thread)
+      -> band-limited AVAudioConverter to 48 kHz Int16 stereo
+      + hardware volume/mute observer on the built-in speaker device (volume sent only when readable)
+      -> 0x0B audioPacket (Int16 LE interleaved) + 0x0C audioControl (active / muted / hasVolume / volume)
       -> dedicated TCP channel to ReceiverHello.audioPort (Network.framework, serviceClass = .interactiveVoice, noDelay=true)
-      -> receiver jitter buffer -> AVAudioEngine AVAudioSourceNode on the default output
+      -> receiver jitter buffer (lock-free SPSC ring) -> AVAudioEngine AVAudioSourceNode render callback on the default output
       + receiver output mute/volume saved on start, mirrored from audioControl, restored on disconnect
 ```
 
@@ -69,8 +73,30 @@ through 25 ms, and six above 25 ms. RTT samples are smoothed per session.
 Audio never shares a socket with video: it travels on its own TCP connection
 marked `interactiveVoice`, so a multi-megabyte lossless settle chunk cannot
 queue in front of a PCM packet. The receiver plays from a small jitter
-buffer. Audio is non-fatal: if
-System Audio Recording is denied or the tap fails, video keeps streaming and
+buffer.
+
+Audio is scoped and yields instead of fighting the user's audio routing:
+
+- **Built-in speakers only.** The tap covers only the built-in speaker
+  device's output stream, never every process on every output. AirPods,
+  Bluetooth, USB, HDMI and AirPlay outputs are never tapped or muted, and a
+  jack/data-source check treats wired headphones on the built-in device as
+  headphones. While another output is selected, audio pauses as
+  `pausedForOutputDevice(deviceName:)` and sound stays on that output.
+- **Microphone bypass.** If any process reports
+  `kAudioProcessPropertyIsRunningInput` (a call, a voice note, dictation),
+  the tap is released at once so macOS echo cancellation sees the real
+  speaker output, and the status is `pausedForMicrophone(appName:)`. Remote
+  audio resumes only after the microphone has been idle for 1.5 s, so a
+  call's brief input gaps do not flap the route.
+- **Silent denial detection.** macOS can deny System Audio Recording without
+  an error and deliver silence. If the tap delivers 2 s of all-zero samples
+  while the built-in speakers are playing, the status becomes
+  `permissionRequired`. The sender retries when it becomes active again,
+  for example on return from System Settings.
+
+Audio is non-fatal: if System Audio Recording is denied or the tap fails,
+video keeps streaming, `SenderCoordinator.audioStatus` says why and
 `SenderCoordinator.audioError` carries the message. Toggling `sendAudio`
 applies live while connected, or on the next connection.
 
@@ -117,7 +143,7 @@ Message types:
   - **Cached resync.** HEVC motion leaves the last acknowledged staging snapshot intact. Settle sends only tiles whose hashes differ. An unchanged image can be presented again using one pixel from its staging base. A new capture cancels unsent chunks. The sender starts fresh after an aborted partial transfer, route change, or lossless rejection.
   - **Typing.** While exact content is presented, LZ4 patches can carry dirty rectangles covering up to 15% of the frame and 1.8 million pixels. The compressed patch budget is 512,000 bytes. Touched tiles with partially updated data are conservatively refreshed on the next cached settle.
 - `0x0B audioPacket` (Binary 24B header: `sequence: UInt64`, `timestampNs: UInt64`, `sampleRate: UInt32`, `channels: UInt8`, `format: UInt8` [0 = Int16 LE interleaved], `reserved: UInt16`, then `pcmBytes`). Sent only on the audio channel.
-- `0x0C audioControl` (Binary 8B: `flags: UInt8` [bit 0 = active, bit 1 = muted], `reserved: UInt8`, `reserved2: UInt16`, `volume: Float32`). Mirrors the sender's hardware volume and mute keys to the receiver's output.
+- `0x0C audioControl` (Binary 8B: `flags: UInt8` [bit 0 = active, bit 1 = muted, bit 2 = hasVolume], `reserved: UInt8`, `reserved2: UInt16`, `volume: Float32`). Mirrors the sender's hardware volume and mute keys to the receiver's output. `volume` is applied only when `hasVolume` is set; when the sender cannot read its source volume it clears the bit and the receiver leaves its own volume untouched, rather than defaulting to 100%.
   - The receiver advertises `supportsAudio: Bool` and `audioPort: UInt16` in `ReceiverHello`. Peers without `supportsAudio` stream video only.
 
 ### 3.4 Multi-Interface Discovery & Wired/Wireless Auto-Switch (`EndpointRanker.swift`, `LinkDiscovery.swift`)
@@ -191,6 +217,16 @@ public struct StreamStats: Equatable, Sendable {
     public var isAudioStreaming: Bool = false  // footer shows "· Audio" while true
 }
 
+public enum AudioRoutingStatus: Equatable, Sendable {
+    case off                                        // Sound switch off, or not streaming
+    case connecting
+    case streaming                                  // playing on the receiver
+    case pausedForMicrophone(appName: String?)      // an app is using the mic; sound stays on this Mac
+    case pausedForOutputDevice(deviceName: String)  // AirPods/headphones/another output selected; sound stays there
+    case permissionRequired                         // System Audio Recording denied (including silent denial)
+    case unavailable(String)                        // e.g. receiver has no audio, audio connection closed
+}
+
 public struct HiDPIPreset: Codable, Hashable, Identifiable, Sendable {
     public let logicalWidth: Int
     public let logicalHeight: Int
@@ -215,6 +251,7 @@ public final class SenderCoordinator: ObservableObject {
     @Published public private(set) var hasScreenRecordingPermission: Bool
     @Published public var sendAudio: Bool                       // default true, persisted in UserDefaults, applies live
     @Published public private(set) var audioError: String?     // non-fatal; video keeps streaming
+    @Published public private(set) var audioStatus: AudioRoutingStatus  // where sound is playing right now; drives the Sound row
 
     public init()
     public func start()
@@ -269,8 +306,15 @@ public final class ReceiverCoordinator: ObservableObject {
    - Triple-press `Esc` on the receiver's keyboard ALWAYS dismisses the overlay locally and restores the display mode.
    - Prevents receiver display sleep only while actively streaming; releases IOPMAssertion immediately on disconnect.
    - Restores the receiver output's saved mute state and volume on disconnect and triple-`Esc`.
-3. **No stuck local mute on the sender**: the sender's speakers are muted only by the Core Audio process tap (`CATapMutedWhenTapped`), never by changing the device's mute or volume. The HAL owns the tap's lifetime, so a disconnect, a disabled Sound switch, a crash or a force quit releases it and the speakers play again at once.
+3. **No stuck local mute, no hijacked calls or headphones on the sender**:
+   - The sender's built-in speakers are muted only by the Core Audio tap scoped to that device's stream (`CATapDescription` + `CATapMutedWhenTapped`), never by changing the device's mute or volume. The HAL owns the tap's lifetime, so a disconnect, a disabled Sound switch, a crash or a force quit releases it and the speakers play again at once.
+   - Other outputs (AirPods, Bluetooth, USB, HDMI, AirPlay, wired headphones detected by jack/data-source) are never tapped; selecting one yields audio to it (`pausedForOutputDevice`).
+   - Conservative microphone bypass: any process with `kAudioProcessPropertyIsRunningInput` releases the tap immediately (`pausedForMicrophone`), so calls keep native macOS echo cancellation; streaming resumes only after no app has used the microphone for 1.5 s.
+   - Real-time safety: the sender IOProc and the receiver render callback only touch lock-free single-producer/single-consumer ring buffers; rate conversion uses a band-limited `AVAudioConverter` off the real-time thread.
+   - Unknown source volume (`hasVolume` clear) leaves the receiver's volume untouched instead of playing at 100%.
+   - Silent System Audio Recording denial (2 s of all-zero samples while the speakers are playing) surfaces as `permissionRequired`, and the sender retries on return from System Settings.
 4. **Zero TCC prompts for Receiver; minimal TCC for Sender**:
    - Receiver requires **zero** TCC permissions (no Screen Recording, no Accessibility, no microphone or audio capture).
-   - Sender requires Screen Recording (once, tied to its signed bundle ID; sign with a stable `SIGN_IDENTITY` so the grant survives rebuilds) and, for sound, a one-time System Audio Recording prompt (`NSAudioCaptureUsageDescription`). Declining audio leaves video unaffected. Cursor tracking uses `NSEvent.mouseLocation` + `NSCursor.currentSystem` without Accessibility permission.
-5. **Zero-traffic idle**: When no screen pixels change, ScreenCaptureKit stops emitting frames -> encoder and network drop to 0 fps / ~0% CPU.
+   - Sender requires Screen Recording (once, tied to its signed bundle ID) and, for sound, a one-time System Audio Recording prompt (`NSAudioCaptureUsageDescription`). Sign with a stable `SIGN_IDENTITY` so both grants survive rebuilds. Declining audio leaves video unaffected. The microphone bypass only reads whether a process is using audio input; RetinaLink never opens the microphone. Cursor tracking uses `NSEvent.mouseLocation` + `NSCursor.currentSystem` without Accessibility permission.
+5. **Near-zero video traffic when idle**: When no screen pixels change, ScreenCaptureKit stops emitting frames -> encoder and video network traffic drop to 0 fps / ~0% CPU. Audio is separate: while it is actively streaming, uncompressed PCM uses about 1.54 Mbps (48,000 × 16 bit × 2 channels) on the dedicated voice-priority channel. Paused or switched-off audio sends nothing.
+6. **Trusted local networks only**: video, cursor and audio travel as unencrypted TCP and UDP. Use a direct cable or a trusted LAN.
