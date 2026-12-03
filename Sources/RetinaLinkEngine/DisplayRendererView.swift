@@ -6,6 +6,7 @@ import CoreVideo
 import ImageIO
 import IOKit.pwr_mgt
 import Metal
+import OSLog
 import QuartzCore
 import RetinaLinkCore
 
@@ -26,7 +27,20 @@ public final class DisplayRendererView: NSView {
     private var overlay: OverlayWindow?
     private var displayedSurface: VideoSurface?
     private var scanout: DisplayScanout?
-    var isPreparingScanout: Bool {
+    private struct Presentation {
+        let surface: VideoSurface
+        let colorSpace: StreamColorSpace
+        let displayID: CGDirectDisplayID
+        let isCurrent: () -> Bool
+        let completed: (Bool) -> Void
+    }
+
+    private var pendingPresentation: Presentation?
+    private var retryTask: Task<Void, Never>?
+    private var screenChanges: Task<Void, Never>?
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "dev.retinalink", category: "display")
+
+    private var isPreparingScanout: Bool {
         overlay == nil && scanout?.logicalSize != nil && scanout?.waitingForAppKit == true
     }
     private var assertion = IOPMAssertionID(kIOPMNullAssertionID)
@@ -80,11 +94,67 @@ public final class DisplayRendererView: NSView {
     @discardableResult
     public func present(_ surface: VideoSurface, colorSpace: StreamColorSpace = .displayP3,
                         on displayID: CGDirectDisplayID = CGMainDisplayID()) -> Bool {
-        let buffer = surface.pixelBuffer
-        guard CVPixelBufferGetIOSurface(buffer) != nil,
-              showWindow(on: displayID, targetPixels: (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer)))
-        else { return false }
-        return presentInView(surface, colorSpace: colorSpace)
+        present(surface, colorSpace: colorSpace, on: displayID, isCurrent: { true }, completed: { _ in })
+    }
+
+    @discardableResult
+    func present(_ surface: VideoSurface, colorSpace: StreamColorSpace, on displayID: CGDirectDisplayID,
+                 isCurrent: @escaping () -> Bool, completed: @escaping (Bool) -> Void) -> Bool {
+        cancelDeferredPresentation()
+        let frame = Presentation(surface: surface, colorSpace: colorSpace, displayID: displayID,
+                                 isCurrent: isCurrent, completed: completed)
+        if let result = presentIfReady(frame) {
+            completed(result)
+            return result
+        }
+        pendingPresentation = frame
+        Self.log.info("Deferring presentation until display mode is ready")
+        screenChanges = Task { [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: NSApplication.didChangeScreenParametersNotification) {
+                guard !Task.isCancelled, let self else { return }
+                self.retryDeferredPresentation()
+            }
+        }
+        retryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(30)) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                self.retryDeferredPresentation()
+            }
+        }
+        return false
+    }
+
+    private func retryDeferredPresentation() {
+        guard let frame = pendingPresentation else { return }
+        guard let presented = presentIfReady(frame) else { return }
+        cancelDeferredPresentation()
+        if presented { Self.log.info("Presented deferred frame after display mode change") }
+        frame.completed(presented)
+    }
+
+    // A nil result means AppKit is still reconciling the target mode.
+    private func presentIfReady(_ frame: Presentation) -> Bool? {
+        let buffer = frame.surface.pixelBuffer
+        guard frame.isCurrent(), CVPixelBufferGetIOSurface(buffer) != nil else { return false }
+        let size = (CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer))
+        let opening = overlay == nil || scanout?.displayID != frame.displayID
+        guard showWindow(on: frame.displayID, targetPixels: size) else {
+            return isPreparingScanout ? nil : false
+        }
+        let presented = presentInView(frame.surface, colorSpace: frame.colorSpace)
+        if presented && opening, let window = overlay {
+            Self.log.info("Presented first frame in window \(window.windowNumber) at \(size.0)×\(size.1) pixels")
+        }
+        return presented
+    }
+
+    private func cancelDeferredPresentation() {
+        pendingPresentation = nil
+        retryTask?.cancel()
+        retryTask = nil
+        screenChanges?.cancel()
+        screenChanges = nil
     }
 
     package func presentInView(_ surface: VideoSurface, colorSpace: StreamColorSpace) -> Bool {
@@ -182,6 +252,7 @@ public final class DisplayRendererView: NSView {
     }
 
     public func dismiss() {
+        cancelDeferredPresentation()
         overlay?.orderOut(nil)
         overlay?.contentView = nil
         overlay?.close()
@@ -222,7 +293,7 @@ public final class DisplayRendererView: NSView {
         var scale = screen.backingScaleFactor
         if let logicalSize = scanout.logicalSize, frame.size != logicalSize || scale != scanout.scale {
             // CoreGraphics applies synchronously. AppKit receives the new
-            // geometry on a subsequent run-loop turn; retry on the next frame.
+            // geometry on a subsequent run-loop turn; retain the frame until then.
             if scanout.waitingForAppKit { return false }
             frame.size = CGDisplayBounds(scanout.displayID).size
             if let mode = CGDisplayCopyDisplayMode(scanout.displayID), mode.width > 0 {

@@ -1,5 +1,6 @@
 import AppKit
 import CoreAudio
+import Darwin
 import Foundation
 
 /// Core Audio process properties include helper processes and non-default
@@ -16,6 +17,8 @@ final class AudioActivityMonitor: @unchecked Sendable {
     private static let pid = AudioOutputDevice.address(kAudioProcessPropertyPID)
     private static let input = AudioOutputDevice.address(kAudioProcessPropertyIsRunningInput)
     private static let output = AudioOutputDevice.address(kAudioProcessPropertyIsRunningOutput)
+    private static let inputDevices = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyDevices,
+        mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
     private let queue: DispatchQueue
     private let changed: @Sendable () -> Void
     private let localPID = getpid()
@@ -45,7 +48,7 @@ final class AudioActivityMonitor: @unchecked Sendable {
             observations.removeValue(forKey: object)?.forEach { $0.remove() }
         }
         for object in peers where observations[object] == nil {
-            observations[object] = [Self.input, Self.output].compactMap { property in
+            observations[object] = [Self.input, Self.output, Self.inputDevices].compactMap { property in
                 AudioPropertyObservation(id: object, property: property, queue: queue, changed: changed)
             }
         }
@@ -60,7 +63,7 @@ final class AudioActivityMonitor: @unchecked Sendable {
             let pid = AudioOutputDevice.read(object, Self.pid, pid_t(0))
             if pid == localPID { continue }
             if let input = AudioOutputDevice.read(object, Self.input, UInt32(0)) {
-                if input != 0 {
+                if input != 0, !Self.isIdleVoiceTrigger(object, pid: pid) {
                     inputActive = true
                     if inputPID == nil { inputPID = pid }
                 }
@@ -72,6 +75,26 @@ final class AudioActivityMonitor: @unchecked Sendable {
             }
         }
         return Activity(inputPID: inputPID, inputActive: inputActive, outputActive: outputActive, readable: readable)
+    }
+
+    private static func isIdleVoiceTrigger(_ object: AudioObjectID, pid: pid_t?) -> Bool {
+        // CoreSpeech's idle wake-word detector reports running input without
+        // owning a HAL input device. Retain the guard for any real device
+        // client, unreadable routing information, or non-system process.
+        guard let pid, pid > 0,
+              AudioOutputDevice.string(object, kAudioProcessPropertyBundleID) == "com.apple.CoreSpeech" else {
+            return false
+        }
+        var devices = inputDevices
+        var bytes: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(object, &devices, 0, nil, &bytes) == noErr, bytes == 0 else {
+            return false
+        }
+        var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &path, UInt32(path.count))
+        guard length > 0 else { return false }
+        let executable = String(decoding: path.prefix(Int(length)).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        return executable == "/System/Library/PrivateFrameworks/CoreSpeech.framework/corespeechd"
     }
 
     static func appName(for pid: pid_t?) -> String? {
