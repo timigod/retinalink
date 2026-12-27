@@ -143,17 +143,6 @@ edge contrast and per-channel error against a Display P3 test pattern.
 See [ARCHITECTURE.md](./ARCHITECTURE.md) for the pipeline, wire protocol,
 link ranking and coordinator contracts.
 
-## Attribution
-
-RetinaLink was built end to end by Timi Ajiboye's coding agents:
-
-- **Gemini 4 Neon** (extra-high thinking): architecture, protocol
-  specification, audit, review and coordination.
-- **Claude Opus 5.5** (high thinking): the macOS SwiftUI menu bar apps, UX
-  copy, packaging and install scripts and documentation.
-- **Codex GPT-6.2 Sol** (high thinking): the CoreGraphics, ScreenCaptureKit,
-  VideoToolbox and lossless streaming engine, tests and hardware verification.
-
 ## License
 
 [MIT](./LICENSE) © 2026 Timi Ajiboye
